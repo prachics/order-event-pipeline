@@ -115,7 +115,7 @@ ORDERFLOW_INTEGRATION=1 .venv/bin/pytest -q tests/test_stream.py tests/test_flow
 confirmed with their stock taken, rejected without a charge, and cancelled with their
 stock freed; `test_partitions.py` sends thirty orders' events through a topic with
 three partitions and checks no confirmation is applied before its order's
-reservation (sent without the order as key, a third of them are); `test_replay.py`
+reservation (in one run with random keys instead, 10 of 30 were); `test_replay.py`
 parks a confirmation that arrives before its reservation, makes the reservation,
 replays it, and checks it is applied once and the dead-letter topic is left empty.
 

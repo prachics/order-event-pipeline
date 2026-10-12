@@ -85,11 +85,29 @@ PAYLOADS: dict[str, type[_Payload]] = {
 }
 
 
-def check(event_type: str, payload: dict) -> None:
-    """Raise Invalid unless the payload holds what `event_type` promises."""
+def check(event_type: str, payload: dict) -> dict:
+    """The payload as `event_type` promises it, with only the fields that type has;
+    Invalid if it does not hold. A NUL character anywhere is refused too: Postgres
+    stores no text with one."""
+    if _holds_nul(payload):
+        raise Invalid(f"{event_type}: a NUL character, which no text field may hold")
     try:
-        PAYLOADS[event_type].model_validate(payload)
+        return PAYLOADS[event_type].model_validate(payload).model_dump()
     except ValidationError as exc:
         problems = "; ".join(f"{'.'.join(str(p) for p in e['loc']) or 'payload'}: {e['msg']}"
                              for e in exc.errors())
         raise Invalid(f"{event_type}: {problems}") from None
+
+
+def _holds_nul(value: object) -> bool:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if "\x00" in item:
+                return True
+        elif isinstance(item, dict):
+            stack += [*item.keys(), *item.values()]
+        elif isinstance(item, list):
+            stack += item
+    return False

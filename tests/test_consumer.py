@@ -124,6 +124,19 @@ def test_an_event_already_applied_is_reported_as_a_duplicate(db):
                                                      {})) == "skipped"
 
 
+def test_only_the_checked_fields_are_applied_and_stored(db):
+    inventory.set_stock(db["inventory"], "SKU-1", 5)
+    order = new_id()
+    payload = order_placed(order, ("SKU-1", 1, 100))
+    payload["items"][0]["note"] = "unchecked"
+    assert apply(db["inventory"], "inventory", Event(new_id(), "OrderPlaced", order,
+                                                     payload)) == "applied"
+    held = db["inventory"].execute("SELECT items FROM reservations").fetchone()["items"]
+    announced = db["inventory"].execute("SELECT payload FROM outbox").fetchone()["payload"]
+    assert held == announced["items"] == [{"sku": "SKU-1", "quantity": 1,
+                                           "unit_price_cents": 100}]
+
+
 def test_a_malformed_event_is_parked_and_leaves_no_trace(db):
     parked = []
     event = Event(new_id(), "OrderPlaced", "o", {"order_id": new_id()})
@@ -437,6 +450,43 @@ def test_an_event_id_that_is_not_a_uuid_is_parked_and_the_next_event_applied(db)
     assert source.committed == [1, 2]
     assert dict(broker.sent[0][3])["reason"] == b"Malformed: eventId is not a UUID"
     assert inventory.get_stock(db["inventory"], "SKU-1")["reserved"] == 1
+
+
+def test_an_event_id_with_a_trailing_newline_is_parked_and_the_next_event_applied(db):
+    order = new_id()
+    bad = message_for("OrderPlaced", order_placed(new_id(), ("SKU-1", 1, 100)), 1)
+    bad._headers = [("eventId", (new_id() + "\n").encode()), ("eventType", b"OrderPlaced")]
+    inventory.set_stock(db["inventory"], "SKU-1", 5)
+    good = message_for("OrderPlaced", order_placed(order, ("SKU-1", 1, 100)), 2)
+    source = Source(bad, good)
+    with pytest.raises(DeadLetterFailed):
+        serve("inventory", source, Broker("refuses"), db["inventory"], source.more)
+    assert source.committed == []
+    source = Source(bad, good)
+    serve("inventory", source, Broker(), db["inventory"], source.more)
+    assert source.committed == [1, 2]
+    assert inventory.get_stock(db["inventory"], "SKU-1")["reserved"] == 1
+
+
+def test_a_reason_postgres_cannot_store_is_parked_and_the_next_event_applied(db):
+    inventory.set_stock(db["inventory"], "SKU-1", 5)
+    poisoned, fine = place(db), place(db)
+    source = Source(
+        message_for("PaymentDeclined", {"order_id": poisoned, "reason": "bad\x00card"}, 1),
+        message_for("PaymentDeclined", {"order_id": fine, "reason": "over the card limit"}, 2))
+    with pytest.raises(DeadLetterFailed):
+        serve("orders", source, Broker("times out"), db["orders"], source.more)
+    assert source.committed == [] and orders.get(db["orders"], poisoned)["status"] == "pending"
+    source = Source(
+        message_for("PaymentDeclined", {"order_id": poisoned, "reason": "bad\x00card"}, 1),
+        message_for("PaymentDeclined", {"order_id": fine, "reason": "over the card limit"}, 2))
+    broker = Broker()
+    serve("orders", source, broker, db["orders"], source.more)
+    assert source.committed == [1, 2]
+    assert dict(broker.sent[0][3])["reason"].startswith(b"Invalid: PaymentDeclined: a NUL")
+    assert orders.get(db["orders"], poisoned)["status"] == "pending"
+    assert orders.get(db["orders"], fine)["status"] == "cancelled"
+    assert count(db["orders"], "processed_events") == 1
 
 
 def test_a_total_beyond_any_order_is_parked_and_the_next_charge_made(db):
