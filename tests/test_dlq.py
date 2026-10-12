@@ -78,17 +78,22 @@ def test_the_events_own_headers_named_like_the_parking_ones_are_kept():
     assert (letter.reason, letter.source) == ("Invalid: OrderPlaced: items", "order.events/0/41")
 
 
-def test_a_letter_too_deep_to_print_is_listed_with_its_text(monkeypatch, capsys):
+@pytest.mark.parametrize("depth", [900, 990, 994, 1000, 2000])
+def test_a_letter_too_deep_to_print_is_listed_with_its_text(monkeypatch, capsys, depth):
     import sys
 
     from orderflow import dlq
-    deep = b"[" * 2000 + b"]" * 2000
-    letters = [dead_letter(Msg(1, HEADERS, value=deep)), dead_letter(Msg(2, HEADERS))]
-    monkeypatch.setattr(dlq, "pending", lambda topic, bootstrap: (letters, []))
+    deep = b"[" * depth + b"0" + b"]" * depth
+    broker = Broker([Msg(0, HEADERS, value=deep), Msg(1, HEADERS)])
+    for m in broker.messages:
+        m.error = lambda: None
+    monkeypatch.setattr(dlq, "_consumer", broker)
     monkeypatch.setattr(sys, "argv", ["orderflow.dlq", "list", "order.events"])
     dlq.main()
-    shown = json.loads(capsys.readouterr().out)
-    assert shown[0]["payload"] == deep.decode() and shown[1]["payload"] == {"order_id": "o-1"}
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [s["offset"] for s in shown] == [0, 1]
+    assert shown[0]["payload"] in (deep.decode(), json.loads(deep))
+    assert shown[1]["payload"] == {"order_id": "o-1"}
 
 
 def test_replay_chooses_by_event_id_and_never_sends_a_letter_without_a_uuid_one():

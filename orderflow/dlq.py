@@ -89,16 +89,16 @@ def _original(headers: list) -> list:
     return headers
 
 
-def display(letter: DeadLetter) -> dict[str, Any]:
-    """A letter as `list` prints it: no raw bytes, and a payload too deeply nested to
-    print shown as its text."""
+def listing(letter: DeadLetter) -> str:
+    """A letter as `list` prints it, one JSON object on a line, without the raw bytes;
+    a payload too deeply nested to write out is shown as its text."""
     shown = {name: getattr(letter, name) for name in DeadLetter.__dataclass_fields__
              if name not in RAW}
     try:
-        json.dumps(shown["payload"], indent=2)       # as `list` prints it
+        return json.dumps(shown)
     except (RecursionError, ValueError, TypeError):
         shown["payload"] = (letter.raw_value or b"").decode(errors="replace")
-    return shown
+        return json.dumps(shown)
 
 
 def replay_headers(letter: DeadLetter) -> list[tuple[str, bytes]]:
@@ -257,7 +257,8 @@ def main() -> None:
     bootstrap = get_settings().kafka_bootstrap
     if args.command == "list":
         letters, _ = pending(args.topic, bootstrap)
-        print(json.dumps([display(d) for d in letters], indent=2))
+        for letter in letters:                 # one per line: a bad one cannot spoil the rest
+            print(listing(letter))
     else:
         done = replay(args.topic, bootstrap, set(args.event_ids) if args.event_ids else None)
         print(f"replayed {len(done)}: {', '.join(d.event_id for d in done)}")

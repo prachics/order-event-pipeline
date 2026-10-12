@@ -79,14 +79,17 @@ reservation made, a bug deployed away), send it back:
 .venv/bin/python -m orderflow.dlq replay order.events      # all of it, or --event-id ID
 ```
 
-A replay sends the original key, value and headers back to the original topic, plus
-`replayedFrom`. The event was never marked processed, so the consumer applies it
-once, or parks it again if the cause is still there. A message without a UUID event
-id cannot be applied once, so it is never replayed. The replayer's consumer group
-(`dlq-replayer`) moves past each letter it sent once the broker confirms the resend,
-so `list` shows only what is still waiting. A letter left out by `--event-id` stays
-waiting, and so does everything after it on its partition: one of those already
-replayed may be offered again, which is harmless, since its event id is applied once.
+`list` prints one JSON object per line. A replay sends the original key, value and
+headers back to the original topic, plus `replayedFrom`. The event was never marked
+processed, so the consumer applies it once, or parks it again if the cause is still
+there. A message without a UUID event id cannot be applied once, so it is never
+replayed; it also stays at the front of its partition's pending letters, so letters
+behind it are offered again on later replays (harmless, but repeated) until it is
+dealt with by hand. The replayer's consumer group (`dlq-replayer`) moves past each
+letter it sent once the broker confirms the resend, so `list` shows only what is
+still waiting. A letter left out by `--event-id` stays waiting, and so does
+everything after it on its partition: one of those already replayed may be offered
+again, which is harmless, since its event id is applied once.
 
 ## Run it
 
