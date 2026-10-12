@@ -57,3 +57,15 @@ def test_stock_cannot_be_set_below_what_is_reserved(client, db):
 def test_a_malformed_id_is_a_validation_error_not_a_server_error(client):
     assert client["orders"].get("/orders/not-a-uuid").status_code == 422
     assert client["payments"].get("/payments/not-a-uuid").status_code == 422
+
+
+def test_the_largest_order_validation_allows_is_placed_whole(client):
+    """20 lines of 100 units at the highest unit price: 20,000,000,000 cents."""
+    items = [{"sku": f"SKU-{i}", "quantity": 100, "unit_price_cents": 10_000_000}
+             for i in range(1, 21)]
+    r = client["orders"].post("/orders", json={"customer": "ada", "items": items})
+    assert r.status_code == 201, r.text
+    assert r.json()["total_cents"] == 20_000_000_000
+    too_many = [*items, {"sku": "SKU-21", "quantity": 1, "unit_price_cents": 1}]
+    assert client["orders"].post("/orders", json={"customer": "ada",
+                                                  "items": too_many}).status_code == 422

@@ -67,11 +67,11 @@ def test_concurrent_retries_create_one_order(db, urls):
     assert len(events(db["orders"])) == 1
 
 
-def test_the_largest_order_validation_allows_is_stored_whole(db):
+def test_an_order_past_the_32_bit_range_is_stored_whole(db):
     big = NewOrder(customer="ada", items=[{"sku": f"SKU-{i}", "quantity": 100,
                                            "unit_price_cents": 10_000_000} for i in range(1, 4)])
     row, _ = orders.place(db["orders"], big)
-    assert row["total_cents"] == 3_000_000_000                 # past the 32-bit range
+    assert row["total_cents"] == 3_000_000_000
 
 
 def test_an_order_settles_once(db):

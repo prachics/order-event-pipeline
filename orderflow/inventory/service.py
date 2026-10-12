@@ -34,10 +34,11 @@ def reserve(conn: psycopg.Connection, order_id: str, items: list[dict]) -> str:
         if done is not None:
             return done["status"]
         wanted = {i["sku"]: i["quantity"] for i in items}
-        # Rows are locked in sku order, so two orders for the same skus cannot deadlock.
+        # Rows are locked in byte order of their skus (COLLATE "C"), the order sorted()
+        # gives release and commit, so no two of them wait on each other's rows.
         rows = {r["sku"]: r for r in conn.execute(
             "SELECT sku, on_hand - reserved AS available FROM stock WHERE sku = ANY(%s) "
-            "ORDER BY sku FOR UPDATE", (sorted(wanted),)).fetchall()}
+            "ORDER BY sku COLLATE \"C\" FOR UPDATE", (sorted(wanted),)).fetchall()}
         short = [sku for sku, qty in wanted.items()
                  if sku not in rows or rows[sku]["available"] < qty]
         if short:

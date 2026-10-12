@@ -61,4 +61,6 @@ ORDERFLOW_INTEGRATION=1 .venv/bin/pytest -q tests/test_stream.py  # through Debe
 ```
 
 The tests make their own databases afresh on each run. Without Postgres they are
-skipped; `ORDERFLOW_REQUIRE_DB=1` makes that a failure.
+skipped; `ORDERFLOW_REQUIRE_DB=1` makes that a failure. The stream tests are the
+exception: Debezium reads the service databases, so they write their orders,
+reservations and payments there, and those rows stay.

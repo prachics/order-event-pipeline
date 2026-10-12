@@ -49,6 +49,13 @@ def capture(conn) -> str:
 ])
 def test_each_outbox_event_reaches_its_topic_keyed_by_order_with_its_id_and_type(
         service, topic, act, event_type):
+    # Twice: on a fresh connector the first event may arrive with its initial snapshot;
+    # the second is written after the first has arrived, so only streaming carries it.
+    for _ in range(2):
+        published(service, topic, act, event_type)
+
+
+def published(service, topic, act, event_type) -> None:
     from confluent_kafka import Consumer
 
     with connect(get_settings().database_url(service)) as conn:
