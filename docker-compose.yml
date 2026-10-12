@@ -1,0 +1,43 @@
+# Postgres (one database per service, logical decoding on for Debezium), Redpanda
+# as the Kafka broker, and Kafka Connect running Debezium. Ports are this machine only.
+services:
+  postgres:
+    image: postgres:16
+    container_name: orderflow-postgres
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10",
+              "-c", "max_wal_senders=10"]
+    environment:
+      POSTGRES_USER: orderflow
+      POSTGRES_PASSWORD: orderflow_dev_password
+      POSTGRES_DB: orderflow
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    container_name: orderflow-redpanda
+    command:
+      - redpanda start
+      - --overprovisioned --smp 1 --memory 1G --reserve-memory 0M --node-id 0 --check=false
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "127.0.0.1:19092:19092"
+
+  connect:
+    image: quay.io/debezium/connect:2.7.3.Final
+    container_name: orderflow-connect
+    depends_on: [postgres, redpanda]
+    environment:
+      BOOTSTRAP_SERVERS: redpanda:9092
+      GROUP_ID: orderflow-connect
+      CONFIG_STORAGE_TOPIC: connect-configs
+      OFFSET_STORAGE_TOPIC: connect-offsets
+      STATUS_STORAGE_TOPIC: connect-status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+    ports:
+      - "127.0.0.1:8083:8083"

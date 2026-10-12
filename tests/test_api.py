@@ -1,0 +1,53 @@
+"""The HTTP surface of each service."""
+
+import pytest
+from fastapi.testclient import TestClient
+
+from orderflow import api
+from orderflow.config import Settings
+
+ORDER = {"customer": "ada", "items": [{"sku": "SKU-1", "quantity": 1, "unit_price_cents": 500}]}
+
+
+@pytest.fixture
+def client(db, monkeypatch):
+    """The apps, pointed at the test databases."""
+    class TestSettings(Settings):
+        def database_url(self, service: str) -> str:
+            return super().database_url(f"{service}_test")
+
+    monkeypatch.setattr(api, "get_settings", TestSettings)
+    return {"orders": TestClient(api.create_orders_app()),
+            "inventory": TestClient(api.create_inventory_app())}
+
+
+def test_placing_an_order_and_retrying_it(client):
+    orders = client["orders"]
+    first = orders.post("/orders", json=ORDER, headers={"Idempotency-Key": "k"})
+    again = orders.post("/orders", json=ORDER, headers={"Idempotency-Key": "k"})
+    assert first.status_code == again.status_code == 201
+    assert first.json()["id"] == again.json()["id"] and first.json()["status"] == "pending"
+    other = orders.post("/orders", headers={"Idempotency-Key": "k"},
+                        json={**ORDER, "customer": "bob"})
+    assert other.status_code == 409
+    assert orders.get(f"/orders/{first.json()['id']}").json()["total_cents"] == 500
+
+
+def test_bad_input_is_refused(client):
+    orders = client["orders"]
+    assert orders.post("/orders", json={"customer": "ada", "items": []}).status_code == 422
+    bad_sku = {"customer": "ada", "items": [{"sku": "x", "quantity": 1, "unit_price_cents": 1}]}
+    assert orders.post("/orders", json=bad_sku).status_code == 422
+    assert orders.get("/orders/00000000-0000-0000-0000-000000000000").status_code == 404
+
+
+def test_stock_cannot_be_set_below_what_is_reserved(client, db):
+    from orderflow.inventory import service as inventory
+
+    inv = client["inventory"]
+    assert inv.put("/stock/SKU-1", json={"on_hand": 3}).json()["available"] == 3
+    inventory.reserve(db["inventory"], "00000000-0000-0000-0000-000000000001",
+                      [{"sku": "SKU-1", "quantity": 2}])
+    assert inv.put("/stock/SKU-1", json={"on_hand": 1}).status_code == 409
+    assert inv.get("/stock/SKU-1").json() == {"sku": "SKU-1", "on_hand": 3, "reserved": 2,
+                                              "available": 1}
