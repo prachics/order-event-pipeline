@@ -34,6 +34,9 @@ class Msg:
         return self._headers
 
 
+OWN = [("eventId", E1.encode()), ("eventType", b"OrderPlaced")]
+PARKED = [("consumer", b"inventory"), ("reason", b"Invalid: OrderPlaced: items"),
+          ("source", b"order.events/0/41")]
 HEADERS = [("eventId", E1.encode()), ("eventType", b"OrderPlaced"), ("consumer", b"inventory"),
            ("reason", b"Invalid: OrderPlaced: items"), ("source", b"order.events/0/41")]
 
@@ -52,7 +55,7 @@ def test_a_parked_message_is_read_back_with_its_reason_and_origin():
 
 def test_a_replay_sends_the_message_as_it_came_without_the_parking_headers():
     bad = b"\xff{"
-    d = dead_letter(Msg(7, [*HEADERS, ("trace", bad)], value=bad))
+    d = dead_letter(Msg(7, [*OWN, ("trace", bad), *PARKED], value=bad))
     assert (d.raw_key, d.raw_value) == (b"o-1", bad)
     assert replay_headers(d) == [("eventId", E1.encode()), ("eventType", b"OrderPlaced"),
                                  ("trace", bad), ("replayedFrom", b"order.events.dlq/0/7")]
@@ -64,8 +67,28 @@ def test_an_unreadable_payload_is_kept_as_text():
 
 
 def test_a_letter_replayed_and_parked_again_carries_one_replayed_from():
-    again = dead_letter(Msg(9, [*HEADERS, ("replayedFrom", b"order.events.dlq/0/7")]))
+    again = dead_letter(Msg(9, [*OWN, ("replayedFrom", b"order.events.dlq/0/7"), *PARKED]))
     assert [k for k, _ in replay_headers(again)] == ["eventId", "eventType", "replayedFrom"]
+
+
+def test_the_events_own_headers_named_like_the_parking_ones_are_kept():
+    own = [*OWN, ("reason", b"customer asked"), ("source", b"web")]
+    letter = dead_letter(Msg(3, [*own, *PARKED]))
+    assert replay_headers(letter)[:-1] == own
+    assert (letter.reason, letter.source) == ("Invalid: OrderPlaced: items", "order.events/0/41")
+
+
+def test_a_letter_too_deep_to_print_is_listed_with_its_text(monkeypatch, capsys):
+    import sys
+
+    from orderflow import dlq
+    deep = b"[" * 2000 + b"]" * 2000
+    letters = [dead_letter(Msg(1, HEADERS, value=deep)), dead_letter(Msg(2, HEADERS))]
+    monkeypatch.setattr(dlq, "pending", lambda topic, bootstrap: (letters, []))
+    monkeypatch.setattr(sys, "argv", ["orderflow.dlq", "list", "order.events"])
+    dlq.main()
+    shown = json.loads(capsys.readouterr().out)
+    assert shown[0]["payload"] == deep.decode() and shown[1]["payload"] == {"order_id": "o-1"}
 
 
 def test_replay_chooses_by_event_id_and_never_sends_a_letter_without_a_uuid_one():

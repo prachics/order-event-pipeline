@@ -18,15 +18,12 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from orderflow.consumer import EVENT_ID
 
 GROUP = "dlq-replayer"
-# Headers the consumer adds when it parks a message, and the replayer when it sends
-# one back: not the event's own.
-ADDED = {"consumer", "reason", "source", "replayedFrom"}
 RAW = ("raw_key", "raw_value", "raw_headers")
 SCAN_SECONDS = 30.0     # how long reading a partition up to its end may take
 BATCH = 500             # letters resent, and confirmed, at a time
@@ -78,7 +75,30 @@ def dead_letter(message: Message) -> DeadLetter:
                       headers.get("eventId", ""), headers.get("eventType", ""),
                       headers.get("reason", ""), headers.get("consumer", ""),
                       headers.get("source", ""), message.key(), message.value(),
-                      tuple((k, v) for k, v in raw if k not in ADDED))
+                      tuple(_original(raw)))
+
+
+def _original(headers: list) -> list:
+    """The message's own headers: without the three the consumer appended when it
+    parked it, nor the replayedFrom a replay appended before that. A header of the
+    event's own that has one of those names is kept."""
+    if [k for k, _ in headers[-3:]] == ["consumer", "reason", "source"]:
+        headers = headers[:-3]
+    if headers and headers[-1][0] == "replayedFrom":
+        headers = headers[:-1]
+    return headers
+
+
+def display(letter: DeadLetter) -> dict[str, Any]:
+    """A letter as `list` prints it: no raw bytes, and a payload too deeply nested to
+    print shown as its text."""
+    shown = {name: getattr(letter, name) for name in DeadLetter.__dataclass_fields__
+             if name not in RAW}
+    try:
+        json.dumps(shown["payload"], indent=2)       # as `list` prints it
+    except (RecursionError, ValueError, TypeError):
+        shown["payload"] = (letter.raw_value or b"").decode(errors="replace")
+    return shown
 
 
 def replay_headers(letter: DeadLetter) -> list[tuple[str, bytes]]:
@@ -198,7 +218,10 @@ def _consumer(bootstrap: str):
 def _producer(bootstrap: str):
     from confluent_kafka import Producer
 
-    return Producer({"bootstrap.servers": bootstrap, "acks": "all", "enable.idempotence": True})
+    # murmur2_random is the Java client's partitioner, which Debezium uses: a replayed
+    # event lands on the partition its key's other events are on.
+    return Producer({"bootstrap.servers": bootstrap, "acks": "all", "enable.idempotence": True,
+                     "partitioner": "murmur2_random"})
 
 
 def replayed_through(pending_letters: list[DeadLetter],
@@ -234,8 +257,7 @@ def main() -> None:
     bootstrap = get_settings().kafka_bootstrap
     if args.command == "list":
         letters, _ = pending(args.topic, bootstrap)
-        print(json.dumps([{k: v for k, v in asdict(d).items() if k not in RAW}
-                          for d in letters], indent=2))
+        print(json.dumps([display(d) for d in letters], indent=2))
     else:
         done = replay(args.topic, bootstrap, set(args.event_ids) if args.event_ids else None)
         print(f"replayed {len(done)}: {', '.join(d.event_id for d in done)}")

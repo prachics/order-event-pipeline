@@ -101,8 +101,57 @@ def test_a_parked_event_is_replayed_once_its_cause_is_fixed(db):
               lambda: time.monotonic() < deadline and seen.messages < 2)
         assert seen.messages == 2
         assert reservation() == "committed" and parking.parked == 1
+        stock = conn.execute("SELECT on_hand, reserved FROM stock WHERE sku = 'SKU-1'").fetchone()
+        assert (stock["on_hand"], stock["reserved"]) == (4, 0)
+        assert conn.execute("SELECT count(*) AS n FROM outbox WHERE aggregateid = %s AND "
+                            "type = 'StockCommitted'", (order,)).fetchone()["n"] == 1
         assert conn.execute("SELECT count(*) AS n FROM processed_events WHERE event_id = %s",
                             (event_id,)).fetchone()["n"] == 1
+    finally:
+        consumer.close()
+        admin.delete_topics([topic, f"{topic}.dlq"])
+
+
+def test_a_replayed_event_goes_back_to_the_partition_its_order_is_on(db):
+    """Debezium publishes with the Java client's partitioner; a replay must place each
+    key the same way, or one order's events would be split across partitions."""
+    from confluent_kafka import Consumer, Producer
+    from confluent_kafka.admin import AdminClient, NewTopic
+
+    bootstrap = get_settings().kafka_bootstrap
+    topic = f"replay-partitions-{uuid.uuid4().hex[:8]}"
+    admin = AdminClient({"bootstrap.servers": bootstrap})
+    admin.create_topics([NewTopic(topic, num_partitions=3, replication_factor=1)])[topic].result(30)
+    like_debezium = Producer({"bootstrap.servers": bootstrap, "partitioner": "murmur2_random"})
+    first: dict[str, int] = {}
+    orders = [str(uuid.uuid4()) for _ in range(20)]
+    for order in orders:            # confirmations with no reservation: each is parked
+        like_debezium.produce(topic, key=order, value=json.dumps({"order_id": order}),
+                              headers=[("eventId", str(uuid.uuid4())),
+                                       ("eventType", "OrderConfirmed")],
+                              on_delivery=lambda e, m: first.__setitem__(m.key().decode(),
+                                                                         m.partition()))
+    assert like_debezium.flush(30) == 0 and len(set(first.values())) > 1
+    consumer = Consumer({"bootstrap.servers": bootstrap, "group.id": f"test-{uuid.uuid4()}",
+                         "enable.auto.commit": False, "auto.offset.reset": "earliest"})
+    consumer.subscribe([topic])
+    parking = Counting(Producer({"bootstrap.servers": bootstrap}))
+    deadline = time.monotonic() + WAIT_SECONDS
+    try:
+        serve("inventory", consumer, parking, db["inventory"],
+              lambda: time.monotonic() < deadline and parking.parked < len(orders))
+        assert len(replay(topic, bootstrap)) == len(orders)
+        reader = Consumer({"bootstrap.servers": bootstrap, "group.id": f"test-{uuid.uuid4()}",
+                           "enable.auto.commit": False, "auto.offset.reset": "earliest"})
+        reader.subscribe([topic])
+        again: dict[str, int] = {}
+        while len(again) < len(orders) and time.monotonic() < deadline:
+            msg = reader.poll(1.0)
+            if msg is not None and not msg.error() and \
+                    any(k == "replayedFrom" for k, _ in msg.headers() or []):
+                again[msg.key().decode()] = msg.partition()
+        reader.close()
+        assert again == first
     finally:
         consumer.close()
         admin.delete_topics([topic, f"{topic}.dlq"])
