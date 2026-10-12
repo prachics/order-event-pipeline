@@ -78,3 +78,93 @@ def test_concurrent_orders_never_oversell(db, urls):
         t.join()
     assert outcomes.count("reserved") == 5 and outcomes.count("rejected") == 7
     assert stock(db["inventory"], "SKU-1")["reserved"] == 5
+
+
+def test_the_same_order_reserved_at_once_is_decided_once(db, urls):
+    """Every delivery gets the decision; one hold, one event."""
+    from concurrent.futures import ThreadPoolExecutor
+    inventory.set_stock(db["inventory"], "SKU-1", 10)
+    oid, barrier = order_id(), threading.Barrier(6)
+
+    def reserve():
+        with connect(urls["inventory"]) as conn:
+            barrier.wait(timeout=10)
+            return inventory.reserve(conn, oid, [{"sku": "SKU-1", "quantity": 4}], 100)
+
+    with ThreadPoolExecutor(6) as pool:
+        results = [f.result(timeout=10) for f in [pool.submit(reserve) for _ in range(6)]]
+    assert results == ["reserved"] * 6
+    assert stock(db["inventory"], "SKU-1")["reserved"] == 4
+    assert events(db["inventory"]) == [("StockReserved", oid)]
+
+
+def test_if_the_event_cannot_be_written_nothing_is_held_or_released(db, monkeypatch):
+    from orderflow import outbox
+    inventory.set_stock(db["inventory"], "SKU-1", 10)
+    held = order_id()
+    inventory.reserve(db["inventory"], held, [{"sku": "SKU-1", "quantity": 4}], 100)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("outbox unavailable")
+
+    monkeypatch.setattr(outbox, "record", broken)
+    other = order_id()
+    conn = db["inventory"]
+    for attempt in (lambda: inventory.reserve(conn, other, [{"sku": "SKU-1", "quantity": 1}], 100),
+                    lambda: inventory.release(conn, held),
+                    lambda: inventory.commit(conn, held)):
+        try:
+            attempt()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the broken outbox went unnoticed")
+    assert stock(db["inventory"], "SKU-1") == {"sku": "SKU-1", "on_hand": 10, "reserved": 4,
+                                               "available": 6}
+    rows = conn.execute("SELECT order_id::text, status FROM reservations").fetchall()
+    assert rows == [{"order_id": held, "status": "reserved"}]
+
+
+def test_a_reservation_and_a_release_lock_skus_in_the_same_order(db, urls):
+    """In this database's collation "SKU1" sorts before "SKU-2"; in byte order, as
+    Python sorts, after. A release that has locked one row and a reservation that
+    locked the other first would each wait for the other: a deadlock."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    for sku in ("SKU-2", "SKU1"):
+        inventory.set_stock(db["inventory"], sku, 10)
+    lines = [{"sku": "SKU-2", "quantity": 1}, {"sku": "SKU1", "quantity": 1}]
+    held = order_id()
+    assert inventory.reserve(db["inventory"], held, lines, 200) == "reserved"
+    first_row = threading.Event()
+
+    class PausesAfterFirstRow:
+        """The release's connection: it stops for a second once it holds one row."""
+
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def execute(self, sql, *args, **kwargs):
+            result = self.conn.execute(sql, *args, **kwargs)
+            if sql.startswith("UPDATE stock") and not first_row.is_set():
+                first_row.set()
+                time.sleep(1)
+            return result
+
+    def release():
+        with connect(urls["inventory"]) as conn:
+            return inventory.release(PausesAfterFirstRow(conn), held)
+
+    def reserve():
+        assert first_row.wait(timeout=10)
+        with connect(urls["inventory"]) as conn:
+            return inventory.reserve(conn, order_id(), lines, 200)
+
+    with ThreadPoolExecutor(2) as pool:
+        released, reserved = pool.submit(release), pool.submit(reserve)
+        assert released.result(timeout=20) is True
+        assert reserved.result(timeout=20) == "reserved"

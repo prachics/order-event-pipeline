@@ -1,5 +1,6 @@
 """Tests run against the compose Postgres, in databases of their own
-(orders_test, inventory_test, payments_test), emptied before each test."""
+(orders_test, inventory_test, payments_test), created for each run and emptied
+before each test."""
 
 import os
 
@@ -26,10 +27,10 @@ def urls():
             pytest.fail(f"database required: {exc}")
         pytest.skip("Postgres not reachable")
     with admin:
+        # Made afresh for every run, so the tables always match the current schema.
         for service in SERVICES:
-            if not admin.execute("SELECT 1 FROM pg_database WHERE datname = %s",
-                                 (f"{service}_test",)).fetchone():
-                admin.execute(f"CREATE DATABASE {service}_test")
+            admin.execute(f"DROP DATABASE IF EXISTS {service}_test WITH (FORCE)")
+            admin.execute(f"CREATE DATABASE {service}_test")
     for service in SERVICES:
         with connect(test_url(service)) as conn:
             create_schema(conn, service)

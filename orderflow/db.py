@@ -42,3 +42,11 @@ def create_schema(conn: psycopg.Connection, service: str) -> None:
     with conn.transaction():
         conn.execute(OUTBOX)
         conn.execute((PACKAGE / service / "schema.sql").read_text())
+
+
+def migrate(urls: dict[str, str]) -> None:
+    """Create every service's tables, outbox included, in its own database. Safe to
+    run again: every statement creates only what is missing."""
+    for service, url in urls.items():
+        with connect(url) as conn:
+            create_schema(conn, service)

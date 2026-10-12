@@ -25,15 +25,20 @@ def get_stock(conn: psycopg.Connection, sku: str) -> dict[str, Any] | None:
 def reserve(conn: psycopg.Connection, order_id: str, items: list[dict], total_cents: int) -> str:
     """Hold every line of the order, or none. Returns 'reserved' or 'rejected'."""
     with conn.transaction():
+        # One decision per order: a second delivery of the same order waits here,
+        # then finds the decision instead of trying to make it again.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                     (f"reservation:{order_id}",))
         done = conn.execute("SELECT status FROM reservations WHERE order_id = %s",
                             (order_id,)).fetchone()
         if done is not None:
             return done["status"]
         wanted = {i["sku"]: i["quantity"] for i in items}
-        # Rows are locked in sku order, so two orders for the same skus cannot deadlock.
+        # Rows are locked in byte order of their skus (COLLATE "C"), the order sorted()
+        # gives release and commit, so no two of them wait on each other's rows.
         rows = {r["sku"]: r for r in conn.execute(
             "SELECT sku, on_hand - reserved AS available FROM stock WHERE sku = ANY(%s) "
-            "ORDER BY sku FOR UPDATE", (sorted(wanted),)).fetchall()}
+            "ORDER BY sku COLLATE \"C\" FOR UPDATE", (sorted(wanted),)).fetchall()}
         short = [sku for sku, qty in wanted.items()
                  if sku not in rows or rows[sku]["available"] < qty]
         if short:
