@@ -1,4 +1,5 @@
-"""A dead letter goes back to its topic once its cause is fixed, and is applied once.
+"""A dead letter goes back to its topic once its cause is fixed, and is applied once,
+even when it is delivered twice.
 Needs Redpanda (`docker compose up -d redpanda`), then
 ORDERFLOW_INTEGRATION=1 pytest tests/test_replay.py."""
 
@@ -29,6 +30,22 @@ class Counting:
 
     def flush(self, timeout):
         return self.producer.flush(timeout)
+
+
+class Seen:
+    """The consumer, counting the messages it hands over."""
+
+    def __init__(self, consumer):
+        self.consumer, self.messages = consumer, 0
+
+    def poll(self, timeout):
+        msg = self.consumer.poll(timeout)
+        if msg is not None and not msg.error():
+            self.messages += 1
+        return msg
+
+    def commit(self, **kwargs):
+        self.consumer.commit(**kwargs)
 
 
 def test_a_parked_event_is_replayed_once_its_cause_is_fixed(db):
@@ -75,8 +92,14 @@ def test_a_parked_event_is_replayed_once_its_cause_is_fixed(db):
         assert [d.event_id for d in replay(topic, bootstrap)] == [event_id]
         assert pending(topic, bootstrap)[0] == [] and replay(topic, bootstrap) == []
 
-        serve("inventory", consumer, parking, conn,
-              lambda: time.monotonic() < deadline and reservation() != "committed")
+        # The replayed event delivered twice: the second must change nothing.
+        producer.produce(topic, key=order, value=json.dumps({"order_id": order}),
+                         headers=[("eventId", event_id), ("eventType", "OrderConfirmed")])
+        assert producer.flush(30) == 0
+        seen = Seen(consumer)
+        serve("inventory", seen, parking, conn,
+              lambda: time.monotonic() < deadline and seen.messages < 2)
+        assert seen.messages == 2
         assert reservation() == "committed" and parking.parked == 1
         assert conn.execute("SELECT count(*) AS n FROM processed_events WHERE event_id = %s",
                             (event_id,)).fetchone()["n"] == 1

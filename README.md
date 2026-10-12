@@ -117,7 +117,8 @@ stock freed; `test_partitions.py` sends thirty orders' events through a topic wi
 three partitions and checks no confirmation is applied before its order's
 reservation (in one run with random keys instead, 10 of 30 were); `test_replay.py`
 parks a confirmation that arrives before its reservation, makes the reservation,
-replays it, and checks it is applied once and the dead-letter topic is left empty.
+replays it, delivers it a second time, and checks it is applied once and nothing is
+left pending for the replayer group.
 
 The tests make their own databases afresh on each run. Without Postgres they are
 skipped; `ORDERFLOW_REQUIRE_DB=1` makes that a failure. The stream and flow tests are

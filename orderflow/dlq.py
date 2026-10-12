@@ -6,15 +6,18 @@
 A consumer parks a message it cannot apply in `<topic>.dlq` as it came, adding who
 parked it, why and where it was read. A parked event was never marked processed, so
 replaying it (the original key, value and headers, byte for byte, back on its
-topic) applies it once if the cause is gone, and parks it again if not. The
-replayer's consumer group remembers how far it has replayed, so `list` shows only
-what is still waiting and nothing is sent twice.
+topic) applies it once if the cause is gone, and parks it again if not. A replay is
+at least once: the replayer's consumer group moves past letters only once the broker
+has confirmed their resend, and only past the unbroken run of replayed letters at
+the front of each partition, so `list` shows what is still waiting; a letter sent
+again after an interruption is harmless, since an event id is applied once.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol
 
@@ -25,6 +28,12 @@ GROUP = "dlq-replayer"
 # one back: not the event's own.
 ADDED = {"consumer", "reason", "source", "replayedFrom"}
 RAW = ("raw_key", "raw_value", "raw_headers")
+SCAN_SECONDS = 30.0     # how long reading a partition up to its end may take
+BATCH = 500             # letters resent, and confirmed, at a time
+
+
+class IncompleteScan(Exception):
+    """The dead-letter topic could not be read to its end: what was read is not all."""
 
 
 @dataclass(frozen=True)
@@ -62,7 +71,7 @@ def dead_letter(message: Message) -> DeadLetter:
     text = (message.value() or b"").decode(errors="replace")
     try:
         payload = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):       # not JSON, or nested past reading
         payload = text
     return DeadLetter(message.topic().removesuffix(".dlq"), message.partition(), message.offset(),
                       (message.key() or b"").decode(errors="replace"), payload,
@@ -82,21 +91,28 @@ def replay_headers(letter: DeadLetter) -> list[tuple[str, bytes]]:
 def chosen(letters: list[DeadLetter], event_ids: set[str] | None) -> list[DeadLetter]:
     """Replayable letters, filtered to `event_ids` if given. A letter without a UUID
     event id (an unreadable message) cannot be applied once, so it is never replayed."""
-    return [d for d in letters if EVENT_ID.match(d.event_id)
+    return [d for d in letters if EVENT_ID.fullmatch(d.event_id)
             and (event_ids is None or d.event_id in event_ids)]
 
 
-def pending(topic: str, bootstrap: str) -> tuple[list[DeadLetter], list]:
-    """Every dead letter the replayer has not passed yet, and the messages behind them."""
-    from confluent_kafka import Consumer, TopicPartition
+def pending(topic: str, bootstrap: str,
+            deadline_seconds: float = SCAN_SECONDS) -> tuple[list[DeadLetter], list]:
+    """Every dead letter the replayer has not passed yet, and the messages behind them.
+    Each partition is read up to the end it had when the scan began; a poll that
+    times out is retried until the deadline, after which, or on a broker error, the
+    scan raises IncompleteScan rather than report a partial backlog as all of it. A
+    dead-letter topic that does not exist yet has no letters."""
+    from confluent_kafka import KafkaError, TopicPartition
 
-    consumer = Consumer({"bootstrap.servers": bootstrap, "group.id": GROUP,
-                         "enable.auto.commit": False, "auto.offset.reset": "earliest"})
+    consumer = _consumer(bootstrap)
     try:
-        meta = consumer.list_topics(f"{topic}.dlq", timeout=10).topics.get(f"{topic}.dlq")
-        if meta is None or meta.error is not None:
+        listing = consumer.list_topics(f"{topic}.dlq", timeout=10).topics.get(f"{topic}.dlq")
+        if listing is None or (listing.error is not None
+                               and listing.error.code() == KafkaError.UNKNOWN_TOPIC_OR_PART):
             return [], []
-        parts = [TopicPartition(f"{topic}.dlq", p) for p in meta.partitions]
+        if listing.error is not None:
+            raise IncompleteScan(f"{topic}.dlq: {listing.error}")
+        parts = [TopicPartition(f"{topic}.dlq", p) for p in listing.partitions]
         committed = {tp.partition: tp.offset for tp in consumer.committed(parts, timeout=10)}
         messages = []
         for tp in parts:
@@ -106,12 +122,16 @@ def pending(topic: str, bootstrap: str) -> tuple[list[DeadLetter], list]:
             if start >= high:
                 continue
             consumer.assign([TopicPartition(tp.topic, tp.partition, start)])
+            deadline = time.monotonic() + deadline_seconds
             while start < high:
-                msg = consumer.poll(5.0)
+                if time.monotonic() > deadline:
+                    raise IncompleteScan(f"{tp.topic}/{tp.partition}: read to {start} of "
+                                         f"{high} in {deadline_seconds} s")
+                msg = consumer.poll(1.0)
                 if msg is None:
-                    break
-                if msg.error():
                     continue
+                if msg.error():
+                    raise IncompleteScan(f"{tp.topic}/{tp.partition}: {msg.error()}")
                 messages.append(msg)
                 start = msg.offset() + 1
         return [dead_letter(m) for m in messages], messages
@@ -120,34 +140,65 @@ def pending(topic: str, bootstrap: str) -> tuple[list[DeadLetter], list]:
 
 
 def replay(topic: str, bootstrap: str, event_ids: set[str] | None = None) -> list[DeadLetter]:
-    """Send the chosen dead letters back to their topic, then move the replayer past
-    every pending letter on each partition (chosen or not, in order up to the last
-    one replayed). Returns what was replayed."""
-    from confluent_kafka import Consumer, Producer, TopicPartition
-
-    letters, messages = pending(topic, bootstrap)
+    """Send the chosen dead letters back to their topic, a batch at a time; after each
+    batch the broker confirmed in full, move the replayer past the run of replayed
+    letters at the front of each partition. A batch not confirmed in full (a flush
+    that times out, a delivery error, a confirmation missing) raises before the
+    replayer moves, so those letters stay pending. Returns what was replayed."""
+    letters, _ = pending(topic, bootstrap)
     picked = chosen(letters, event_ids)
     if not picked:
         return []
-    producer = Producer({"bootstrap.servers": bootstrap, "acks": "all",
-                         "enable.idempotence": True})
-    errors: list = []
-    for letter in picked:
-        producer.produce(letter.topic, key=letter.raw_key, value=letter.raw_value,
-                         headers=replay_headers(letter),
-                         on_delivery=lambda error, _message: errors.append(error))
-    if producer.flush(30) != 0 or len(errors) != len(picked) or any(errors):
-        raise RuntimeError("some replays were not confirmed; nothing was marked replayed")
-    advance = replayed_through(letters, picked)
-    if advance:
-        consumer = Consumer({"bootstrap.servers": bootstrap, "group.id": GROUP,
-                             "enable.auto.commit": False})
+    producer = _producer(bootstrap)
+    done: list[DeadLetter] = []
+    for i in range(0, len(picked), BATCH):
+        batch = picked[i:i + BATCH]
+        errors: list = []
+        for letter in batch:
+            _produce(producer, letter, errors)
+        if producer.flush(30) != 0 or len(errors) != len(batch) or any(errors):
+            raise RuntimeError(f"{len(done)} replays confirmed; the next batch was not, so "
+                               "its letters stay pending")
+        done += batch
+        _commit(bootstrap, topic, replayed_through(letters, done))
+    return done
+
+
+def _produce(producer, letter: DeadLetter, errors: list) -> None:
+    while True:
         try:
-            consumer.commit(offsets=[TopicPartition(f"{topic}.dlq", p, o)
-                                     for p, o in advance.items()], asynchronous=False)
-        finally:
-            consumer.close()
-    return picked
+            producer.produce(letter.topic, key=letter.raw_key, value=letter.raw_value,
+                             headers=replay_headers(letter),
+                             on_delivery=lambda error, _message: errors.append(error))
+            return
+        except BufferError:                     # the producer's queue is full: let it drain
+            producer.poll(0.5)
+
+
+def _commit(bootstrap: str, topic: str, advance: dict[int, int]) -> None:
+    from confluent_kafka import TopicPartition
+
+    if not advance:
+        return
+    consumer = _consumer(bootstrap)
+    try:
+        consumer.commit(offsets=[TopicPartition(f"{topic}.dlq", p, o) for p, o in advance.items()],
+                        asynchronous=False)
+    finally:
+        consumer.close()
+
+
+def _consumer(bootstrap: str):
+    from confluent_kafka import Consumer
+
+    return Consumer({"bootstrap.servers": bootstrap, "group.id": GROUP,
+                     "enable.auto.commit": False, "auto.offset.reset": "earliest"})
+
+
+def _producer(bootstrap: str):
+    from confluent_kafka import Producer
+
+    return Producer({"bootstrap.servers": bootstrap, "acks": "all", "enable.idempotence": True})
 
 
 def replayed_through(pending_letters: list[DeadLetter],
