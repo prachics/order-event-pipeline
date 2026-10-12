@@ -95,7 +95,7 @@ ORDERFLOW_INTEGRATION=1 .venv/bin/pytest -q tests/test_stream.py tests/test_flow
 confirmed with their stock taken, rejected without a charge, and cancelled with their
 stock freed; `test_partitions.py` sends thirty orders' events through a topic with
 three partitions and checks no confirmation is applied before its order's
-reservation (sent without the order as key, a third of them are).
+reservation (in one run with random keys instead, 10 of 30 were).
 
 The tests make their own databases afresh on each run. Without Postgres they are
 skipped; `ORDERFLOW_REQUIRE_DB=1` makes that a failure. The stream and flow tests are

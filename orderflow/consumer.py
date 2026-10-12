@@ -108,14 +108,14 @@ def apply(conn: psycopg.Connection, consumer: str, event: Event) -> str:
     handler = HANDLERS[consumer].get(event.type)
     if handler is None:
         return "skipped"
-    events.check(event.type, event.payload)
+    payload = events.check(event.type, event.payload)
     with conn.transaction():
         first = conn.execute(
             "INSERT INTO processed_events (consumer, event_id) VALUES (%s, %s) "
             "ON CONFLICT DO NOTHING RETURNING 1", (consumer, event.id)).fetchone()
         if first is None:
             return "duplicate"
-        handler(conn, event.payload)
+        handler(conn, payload)
     return "applied"
 
 
@@ -152,11 +152,11 @@ def decode(topic: str, partition: int, offset: int, key: bytes | None, value: by
         raise Malformed("a header or the key is not UTF-8") from exc
     try:
         payload = json.loads(value) if value else None
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise Malformed("value is not JSON") from exc
     if not isinstance(payload, dict) or "eventId" not in meta or "eventType" not in meta:
         raise Malformed("missing payload, eventId or eventType")
-    if not EVENT_ID.match(meta["eventId"]):
+    if not EVENT_ID.fullmatch(meta["eventId"]):
         raise Malformed("eventId is not a UUID")
     return Event(meta["eventId"], meta["eventType"], order, payload, topic, partition, offset)
 
