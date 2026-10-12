@@ -3,13 +3,12 @@
 Three services, orders, inventory and payments, that keep each other consistent
 through events instead of shared tables or distributed transactions.
 
-**Status:** services and the transactional outbox done; consumers, replay, the
+**Status:** services, the transactional outbox and the consumers done; replay, the
 chaos suite and dashboards in progress.
 
 ## How an order moves
 
-The flow the services are built for; the consumers that carry events between them
-come next (see Status).
+Each arrow is an event a consumer applies in the service it points to.
 
 ```
 POST /orders ──> orders: pending ──OrderPlaced──> inventory: hold every line, or none
@@ -40,6 +39,26 @@ all lines or none, with the rows locked in a fixed order so that two orders for
 the same items cannot deadlock, and a check constraint keeps reserved stock from
 exceeding what is on hand.
 
+## Consumers
+
+Each service runs a consumer (`python -m orderflow.consumer <service>`) for the
+topics it reacts to: inventory reads `order.events`, payments `inventory.events`,
+orders both `inventory.events` and `payment.events`.
+
+- **Once, though delivered at least once.** A consumer records each event's id in
+  its service's `processed_events` table in the same transaction as the event's
+  effect, so a redelivered event changes nothing. Offsets are committed by hand,
+  only after an event was applied, found already applied, or parked.
+- **In order per order.** Events are keyed by the order id, so one order's events
+  share a partition, and a consumer applies a partition's events one at a time.
+- **Retry what may clear, park what cannot.** A dropped connection or a deadlock is
+  retried with capped backoff; if it persists the consumer stops without committing,
+  and the event comes back when it restarts. A malformed event, or one that does not
+  fit the order's state (a payment for an order already cancelled, say), goes to
+  `<topic>.dlq` with the reason and where it came from.
+- StockReserved carries the order's total, so payments never reads the orders
+  database.
+
 ## Run it
 
 ```bash
@@ -48,6 +67,7 @@ python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m orderflow migrate    # each service's tables, outbox included
 .venv/bin/python -m connect.register     # one outbox connector per service database
 .venv/bin/uvicorn orderflow.api:orders --port 8301
+.venv/bin/python -m orderflow.consumer inventory  # and payments, orders: one process each
 ```
 
 The inventory and payments APIs are `orderflow.api:inventory` and
@@ -57,8 +77,13 @@ The inventory and payments APIs are `orderflow.api:inventory` and
 
 ```bash
 .venv/bin/pytest -q                                           # needs the compose Postgres
-ORDERFLOW_INTEGRATION=1 .venv/bin/pytest -q tests/test_stream.py  # through Debezium and Redpanda
+ORDERFLOW_INTEGRATION=1 .venv/bin/pytest -q tests/test_stream.py tests/test_flow.py
 ```
+
+`test_stream.py` follows each service's events through Debezium to its topic;
+`test_flow.py` runs the three consumers as processes and follows whole orders:
+confirmed with their stock taken, rejected without a charge, and cancelled with their
+stock freed.
 
 The tests make their own databases afresh on each run. Without Postgres they are
 skipped; `ORDERFLOW_REQUIRE_DB=1` makes that a failure. The stream tests are the
