@@ -74,7 +74,7 @@ def reservation(order_id: str) -> str | None:
 
 
 def test_an_order_with_stock_and_a_good_card_is_confirmed_and_its_stock_taken(consumers):
-    sku = f"FLOW-{uuid.uuid4().hex[:8]}"
+    sku = f"FLOW-{uuid.uuid4().hex[:8].upper()}"
     order_id = place(sku, 2, 1_000, stock=5)
     assert wait_for(lambda: status(order_id), "the order settled") == "confirmed"
     assert wait_for(lambda: reservation(order_id) == "committed", "the stock committed")
@@ -86,14 +86,14 @@ def test_an_order_with_stock_and_a_good_card_is_confirmed_and_its_stock_taken(co
 
 
 def test_an_order_without_stock_is_rejected_and_never_charged(consumers):
-    order_id = place(f"FLOW-{uuid.uuid4().hex[:8]}", 1, 1_000, stock=None)
+    order_id = place(f"FLOW-{uuid.uuid4().hex[:8].upper()}", 1, 1_000, stock=None)
     assert wait_for(lambda: status(order_id), "the order settled") == "rejected"
     with db("payments") as conn:
         assert payments.get(conn, order_id) is None
 
 
 def test_a_declined_payment_cancels_the_order_and_frees_its_stock(consumers):
-    sku = f"FLOW-{uuid.uuid4().hex[:8]}"
+    sku = f"FLOW-{uuid.uuid4().hex[:8].upper()}"
     order_id = place(sku, 1, payments.CARD_LIMIT_CENTS + 1, stock=1)
     assert wait_for(lambda: status(order_id), "the order settled") == "cancelled"
     assert wait_for(lambda: reservation(order_id) == "released", "the stock released")
