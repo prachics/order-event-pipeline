@@ -8,6 +8,9 @@ chaos suite and dashboards in progress.
 
 ## How an order moves
 
+The flow the services are built for; the consumers that carry events between them
+come next (see Status).
+
 ```
 POST /orders ──> orders: pending ──OrderPlaced──> inventory: hold every line, or none
                                                       │
@@ -24,8 +27,10 @@ Each service owns its own database. A state change and the event announcing it
 are written in one transaction, the event as a row in the service's `outbox`
 table, so neither can exist without the other. Debezium reads new outbox rows
 from the Postgres WAL and publishes each to `<aggregate>.events` in Redpanda (a
-Kafka-compatible broker), keyed by the aggregate id, so all events about one order
-land on one partition in the order they were written.
+Kafka-compatible broker), keyed by the aggregate id, so each service's events about
+one order land on one partition of its topic in the order they were written. There
+is no single order across the three topics: `order.events`, `inventory.events` and
+`payment.events` are ordered each on its own.
 
 Every operation can be delivered more than once and still happens once: an order
 placed with a repeated `Idempotency-Key` returns the first order (a different body
@@ -40,6 +45,7 @@ exceeding what is on hand.
 ```bash
 docker compose up -d                     # Postgres, Redpanda, Debezium (Kafka Connect)
 python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/python -m orderflow migrate    # each service's tables, outbox included
 .venv/bin/python -m connect.register     # one outbox connector per service database
 .venv/bin/uvicorn orderflow.api:orders --port 8301
 ```
@@ -54,5 +60,7 @@ The inventory and payments APIs are `orderflow.api:inventory` and
 ORDERFLOW_INTEGRATION=1 .venv/bin/pytest -q tests/test_stream.py  # through Debezium and Redpanda
 ```
 
-Without Postgres the database tests are skipped; `ORDERFLOW_REQUIRE_DB=1` makes
-that a failure.
+The tests make their own databases afresh on each run. Without Postgres they are
+skipped; `ORDERFLOW_REQUIRE_DB=1` makes that a failure. The stream tests are the
+exception: Debezium reads the service databases, so they write their orders,
+reservations and payments there, and those rows stay.

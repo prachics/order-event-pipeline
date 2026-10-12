@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS orders (
     id              UUID        PRIMARY KEY,
     customer        TEXT        NOT NULL,
     items           JSONB       NOT NULL,
-    total_cents     INT         NOT NULL CHECK (total_cents > 0),
+    total_cents     BIGINT      NOT NULL CHECK (total_cents > 0),
     status          TEXT        NOT NULL DEFAULT 'pending'
                                 CHECK (status IN ('pending', 'confirmed', 'rejected', 'cancelled')),
     reason          TEXT,

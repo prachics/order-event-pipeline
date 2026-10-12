@@ -14,6 +14,7 @@ services:
       - "127.0.0.1:5434:5432"
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - postgres-data:/var/lib/postgresql/data
 
   redpanda:
     image: redpandadata/redpanda:v24.2.7
@@ -25,6 +26,8 @@ services:
       - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
     ports:
       - "127.0.0.1:19092:19092"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
 
   connect:
     image: quay.io/debezium/connect:2.7.3.Final
@@ -41,3 +44,8 @@ services:
       STATUS_STORAGE_REPLICATION_FACTOR: 1
     ports:
       - "127.0.0.1:8083:8083"
+
+# Kept across `docker compose down`; `down -v` removes them and starts afresh.
+volumes:
+  postgres-data:
+  redpanda-data:
