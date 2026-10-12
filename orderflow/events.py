@@ -5,6 +5,14 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from orderflow.orders.service import (
+    MAX_LINES,
+    MAX_QUANTITY,
+    MAX_TOTAL_CENTS,
+    MAX_UNIT_PRICE_CENTS,
+    SKU,
+)
+
 ORDER_ID = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 
 
@@ -20,16 +28,17 @@ class _Payload(BaseModel):
 
 class Line(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
-    sku: str = Field(pattern=r"^[A-Z0-9-]{3,32}$")
-    quantity: int = Field(ge=1, le=100)
+    sku: str = Field(pattern=SKU)
+    quantity: int = Field(ge=1, le=MAX_QUANTITY)
 
 
 class PricedLine(Line):
-    unit_price_cents: int = Field(ge=1, le=10_000_000)
+    unit_price_cents: int = Field(ge=1, le=MAX_UNIT_PRICE_CENTS)
 
 
 class _Lines(_Payload):
-    total_cents: int = Field(ge=1)
+    # Bounded by what an order can add up to, which also keeps it inside BIGINT.
+    total_cents: int = Field(ge=1, le=MAX_TOTAL_CENTS)
 
     @model_validator(mode="after")
     def _one_line_per_sku(self):
@@ -40,7 +49,7 @@ class _Lines(_Payload):
 
 
 class OrderPlaced(_Lines):
-    items: list[PricedLine] = Field(min_length=1, max_length=20)
+    items: list[PricedLine] = Field(min_length=1, max_length=MAX_LINES)
 
     @model_validator(mode="after")
     def _total_is_the_lines(self):
@@ -50,7 +59,7 @@ class OrderPlaced(_Lines):
 
 
 class StockReserved(_Lines):
-    items: list[Line] = Field(min_length=1, max_length=20)
+    items: list[Line] = Field(min_length=1, max_length=MAX_LINES)
 
 
 class _Because(_Payload):
@@ -62,7 +71,7 @@ class _Settled(_Payload):
 
 
 class PaymentCaptured(_Payload):
-    amount_cents: int = Field(ge=1)
+    amount_cents: int = Field(ge=1, le=MAX_TOTAL_CENTS)
 
 
 PAYLOADS: dict[str, type[_Payload]] = {

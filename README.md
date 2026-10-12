@@ -48,8 +48,8 @@ orders both `inventory.events` and `payment.events`.
 - **Once, though delivered at least once.** A consumer records each event's id in
   its service's `processed_events` table in the same transaction as the event's
   effect, so a redelivered event changes nothing. Offsets are committed by hand,
-  only after an event was applied, found already applied, or parked and the broker
-  confirmed the dead letter.
+  only after an event was applied, found already applied, skipped (a type the
+  consumer does not handle), or parked and the broker confirmed the dead letter.
 - **In order per order.** Events are keyed by the order id, so one order's events
   share a partition, and a consumer applies a partition's events one at a time.
 - **Checked before applied.** Each event type's payload is validated first
@@ -57,7 +57,8 @@ orders both `inventory.events` and `payment.events`.
   per sku, an order's total the sum of its lines. A payload that fails changes
   nothing.
 - **Retry what may clear, park what cannot, stop on anything else.** A dropped
-  connection or a deadlock is retried with capped backoff. A message that is not an
+  connection or a deadlock is retried with capped backoff, on a new connection if
+  the old one broke. A message that is not an
   event (not JSON, not UTF-8), a payload its type does not allow, or an event that
   does not fit the state (a payment for an order already cancelled, a confirmation
   for stock already released) goes to `<topic>.dlq` byte for byte, with the reason
@@ -85,13 +86,16 @@ The inventory and payments APIs are `orderflow.api:inventory` and
 
 ```bash
 .venv/bin/pytest -q                                           # needs the compose Postgres
-ORDERFLOW_INTEGRATION=1 .venv/bin/pytest -q tests/test_stream.py tests/test_flow.py
+ORDERFLOW_INTEGRATION=1 .venv/bin/pytest -q tests/test_stream.py tests/test_flow.py \
+    tests/test_partitions.py
 ```
 
 `test_stream.py` follows each service's events through Debezium to its topic;
 `test_flow.py` runs the three consumers as processes and follows whole orders:
 confirmed with their stock taken, rejected without a charge, and cancelled with their
-stock freed.
+stock freed; `test_partitions.py` sends thirty orders' events through a topic with
+three partitions and checks no confirmation is applied before its order's
+reservation (sent without the order as key, a third of them are).
 
 The tests make their own databases afresh on each run. Without Postgres they are
 skipped; `ORDERFLOW_REQUIRE_DB=1` makes that a failure. The stream and flow tests are

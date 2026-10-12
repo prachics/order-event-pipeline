@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import psycopg
 import pytest
 
-from orderflow.consumer import TOPICS, DeadLetterFailed, Event, apply, handle, serve
+from orderflow.consumer import TOPICS, Database, DeadLetterFailed, Event, apply, handle, serve
 from orderflow.inventory import service as inventory
 from orderflow.orders import service as orders
 from orderflow.orders.service import NewOrder
@@ -261,6 +261,41 @@ def test_a_failure_that_persists_stops_the_consumer_uncommitted(db, monkeypatch)
                lambda e, r: None, attempts=3, sleep=lambda s: None)
 
 
+def test_a_dropped_connection_is_replaced_and_the_event_applied_once(db, urls):
+    from orderflow.db import connect
+
+    database = Database(lambda: connect(urls["payments"]))
+    lost = database.connection().info.backend_pid
+    db["payments"].execute("SELECT pg_terminate_backend(%s)", (lost,))
+    order = new_id()
+    slept = []
+    assert handle(database, "payments", Event(new_id(), "StockReserved", order,
+                                              stock_reserved(order)),
+                  lambda e, r: None, sleep=slept.append) == "applied"
+    assert len(slept) == 1 and database.connection().info.backend_pid != lost
+    assert count(db["payments"], "payments") == 1 and count(db["payments"], "processed_events") == 1
+    database.close()
+
+
+def test_a_database_that_comes_back_is_reconnected_to(db, urls):
+    from orderflow.db import connect
+
+    tries = []
+
+    def opens_on_the_third_try():
+        tries.append(1)
+        if len(tries) < 3:
+            raise psycopg.OperationalError("connection refused")
+        return connect(urls["payments"])
+    database = Database(opens_on_the_third_try)
+    order = new_id()
+    assert handle(database, "payments", Event(new_id(), "StockReserved", order,
+                                              stock_reserved(order)),
+                  lambda e, r: None, sleep=lambda s: None) == "applied"
+    assert len(tries) == 3 and count(db["payments"], "payments") == 1
+    database.close()
+
+
 @pytest.mark.parametrize("same_event", [True, False])
 def test_two_charges_for_one_order_at_once_charge_it_once(db, urls, same_event):
     from orderflow.db import connect
@@ -385,6 +420,35 @@ def test_a_message_that_is_not_an_event_is_parked_byte_for_byte_and_passed(db):
     assert broker.sent[0][3][0] == ("eventId", bad_utf8)          # the original header, kept
     assert broker.sent[1][1] == bad_utf8 and broker.sent[2][2] == bad_utf8
     assert inventory.get_stock(db["inventory"], "SKU-1")["reserved"] == 1   # the event applied
+
+
+def test_an_event_id_that_is_not_a_uuid_is_parked_and_the_next_event_applied(db):
+    order = new_id()
+    bad = message_for("OrderPlaced", order_placed(new_id(), ("SKU-1", 1, 100)), 1)
+    bad._headers = [("eventId", b"not-a-uuid"), ("eventType", b"OrderPlaced")]
+    inventory.set_stock(db["inventory"], "SKU-1", 5)
+    source = Source(bad, message_for("OrderPlaced", order_placed(order, ("SKU-1", 1, 100)), 2))
+    with pytest.raises(DeadLetterFailed):                      # unconfirmed: not committed
+        serve("inventory", source, Broker("times out"), db["inventory"], source.more)
+    assert source.committed == []
+    source = Source(bad, message_for("OrderPlaced", order_placed(order, ("SKU-1", 1, 100)), 2))
+    broker = Broker()
+    serve("inventory", source, broker, db["inventory"], source.more)
+    assert source.committed == [1, 2]
+    assert dict(broker.sent[0][3])["reason"] == b"Malformed: eventId is not a UUID"
+    assert inventory.get_stock(db["inventory"], "SKU-1")["reserved"] == 1
+
+
+def test_a_total_beyond_any_order_is_parked_and_the_next_charge_made(db):
+    order = new_id()
+    source = Source(
+        message_for("StockReserved", stock_reserved(new_id(), total=2 ** 63), 1),
+        message_for("StockReserved", stock_reserved(order), 2))
+    broker = Broker()
+    serve("payments", source, broker, db["payments"], source.more)
+    assert source.committed == [1, 2] and len(broker.sent) == 1
+    assert dict(broker.sent[0][3])["reason"].startswith(b"Invalid: StockReserved: total_cents")
+    assert count(db["payments"], "payments") == 1 and payments.get(db["payments"], order)
 
 
 def test_a_failure_that_is_not_the_events_stops_the_loop_before_its_offset(db, monkeypatch):
