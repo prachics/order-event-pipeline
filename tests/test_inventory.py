@@ -3,6 +3,7 @@
 import threading
 import uuid
 
+import pytest
 from conftest import events
 
 from orderflow.db import connect
@@ -56,9 +57,25 @@ def test_release_returns_stock_and_commit_ships_it(db):
     inventory.reserve(conn, cancelled, [{"sku": "SKU-1", "quantity": 1}], 100)
     assert inventory.release(conn, cancelled) and not inventory.release(conn, cancelled)
     assert inventory.commit(conn, kept) and not inventory.commit(conn, kept)
-    assert not inventory.release(conn, kept), "a shipped order cannot be released"
     assert dict(stock(conn, "SKU-1")) == {"sku": "SKU-1", "on_hand": 3, "reserved": 0,
                                          "available": 3}
+
+
+def test_a_change_that_does_not_fit_the_reservation_is_refused_and_changes_nothing(db):
+    conn = db["inventory"]
+    inventory.set_stock(conn, "SKU-1", 5)
+    shipped, released, rejected = order_id(), order_id(), order_id()
+    inventory.reserve(conn, shipped, [{"sku": "SKU-1", "quantity": 2}], 100)
+    inventory.reserve(conn, released, [{"sku": "SKU-1", "quantity": 1}], 100)
+    inventory.reserve(conn, rejected, [{"sku": "SKU-1", "quantity": 99}], 100)
+    inventory.commit(conn, shipped)
+    inventory.release(conn, released)
+    before = dict(stock(conn, "SKU-1")), len(events(conn))
+    for change, order in ((inventory.release, shipped), (inventory.commit, released),
+                          (inventory.commit, rejected), (inventory.release, order_id())):
+        with pytest.raises(inventory.InvalidTransition):
+            change(conn, order)
+    assert (dict(stock(conn, "SKU-1")), len(events(conn))) == before
 
 
 def test_concurrent_orders_never_oversell(db, urls):

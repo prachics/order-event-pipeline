@@ -13,16 +13,20 @@ from pydantic import BaseModel, Field, field_validator
 
 from orderflow import outbox
 
+SKU = r"^[A-Z0-9-]{3,32}$"
+MAX_LINES, MAX_QUANTITY, MAX_UNIT_PRICE_CENTS = 20, 100, 10_000_000
+MAX_TOTAL_CENTS = MAX_LINES * MAX_QUANTITY * MAX_UNIT_PRICE_CENTS
+
 
 class Item(BaseModel):
-    sku: str = Field(pattern=r"^[A-Z0-9-]{3,32}$")
-    quantity: int = Field(ge=1, le=100)
-    unit_price_cents: int = Field(ge=1, le=10_000_000)
+    sku: str = Field(pattern=SKU)
+    quantity: int = Field(ge=1, le=MAX_QUANTITY)
+    unit_price_cents: int = Field(ge=1, le=MAX_UNIT_PRICE_CENTS)
 
 
 class NewOrder(BaseModel):
     customer: str = Field(min_length=1, max_length=80)
-    items: list[Item] = Field(min_length=1, max_length=20)
+    items: list[Item] = Field(min_length=1, max_length=MAX_LINES)
 
     @field_validator("items")
     @classmethod
@@ -41,7 +45,11 @@ class IdempotencyConflict(Exception):
 
 
 class InvalidTransition(Exception):
-    pass
+    """The order is in a final status the change does not fit."""
+
+
+class UnknownOrder(LookupError):
+    """No order has this id."""
 
 
 def place(conn: psycopg.Connection, order: NewOrder,
@@ -89,7 +97,7 @@ def settle(conn: psycopg.Connection, order_id: str, status: str, reason: str | N
         row = conn.execute("SELECT status FROM orders WHERE id = %s FOR UPDATE",
                            (order_id,)).fetchone()
         if row is None:
-            raise LookupError(order_id)
+            raise UnknownOrder(order_id)
         if row["status"] == status:
             return False
         if row["status"] != "pending":

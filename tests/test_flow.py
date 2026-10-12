@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -24,25 +25,48 @@ pytestmark = pytest.mark.skipif(not os.environ.get("ORDERFLOW_INTEGRATION"),
 WAIT_SECONDS = 120
 
 
+class Consumers:
+    """The three consumers as processes, each logging to a file; a check that one has
+    exited, with the end of its log."""
+
+    def __init__(self, logs):
+        self.running = {}
+        for name in ("inventory", "payments", "orders"):
+            log = open(logs / f"{name}.log", "w")      # noqa: SIM115 - closed in stop()
+            self.running[name] = (subprocess.Popen(
+                [sys.executable, "-m", "orderflow.consumer", name],
+                stdout=log, stderr=subprocess.STDOUT), log)
+
+    def check(self) -> None:
+        for name, (process, log) in self.running.items():
+            if process.poll() is not None:
+                log.flush()
+                tail = Path(log.name).read_text()[-2000:]
+                raise AssertionError(f"the {name} consumer exited ({process.returncode}):\n{tail}")
+
+    def stop(self) -> None:
+        for process, _ in self.running.values():
+            process.terminate()
+        for process, log in self.running.values():
+            process.wait(timeout=30)
+            log.close()
+
+
 @pytest.fixture(scope="module")
-def consumers():
-    running = [subprocess.Popen([sys.executable, "-m", "orderflow.consumer", name],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-               for name in ("inventory", "payments", "orders")]
-    yield
-    for process in running:
-        process.terminate()
-    for process in running:
-        process.wait(timeout=30)
+def consumers(tmp_path_factory):
+    running = Consumers(tmp_path_factory.mktemp("consumer-logs"))
+    yield running
+    running.stop()
 
 
 def db(service: str):
     return connect(get_settings().database_url(service))
 
 
-def wait_for(check, what: str):
+def wait_for(check, what: str, consumers: Consumers):
     deadline = time.monotonic() + WAIT_SECONDS
     while time.monotonic() < deadline:
+        consumers.check()
         found = check()
         if found:
             return found
@@ -76,8 +100,8 @@ def reservation(order_id: str) -> str | None:
 def test_an_order_with_stock_and_a_good_card_is_confirmed_and_its_stock_taken(consumers):
     sku = f"FLOW-{uuid.uuid4().hex[:8].upper()}"
     order_id = place(sku, 2, 1_000, stock=5)
-    assert wait_for(lambda: status(order_id), "the order settled") == "confirmed"
-    assert wait_for(lambda: reservation(order_id) == "committed", "the stock committed")
+    assert wait_for(lambda: status(order_id), "the order settled", consumers) == "confirmed"
+    assert wait_for(lambda: reservation(order_id) == "committed", "the stock committed", consumers)
     with db("payments") as conn:
         assert payments.get(conn, order_id)["status"] == "captured"
     with db("inventory") as conn:
@@ -87,7 +111,7 @@ def test_an_order_with_stock_and_a_good_card_is_confirmed_and_its_stock_taken(co
 
 def test_an_order_without_stock_is_rejected_and_never_charged(consumers):
     order_id = place(f"FLOW-{uuid.uuid4().hex[:8].upper()}", 1, 1_000, stock=None)
-    assert wait_for(lambda: status(order_id), "the order settled") == "rejected"
+    assert wait_for(lambda: status(order_id), "the order settled", consumers) == "rejected"
     with db("payments") as conn:
         assert payments.get(conn, order_id) is None
 
@@ -95,8 +119,8 @@ def test_an_order_without_stock_is_rejected_and_never_charged(consumers):
 def test_a_declined_payment_cancels_the_order_and_frees_its_stock(consumers):
     sku = f"FLOW-{uuid.uuid4().hex[:8].upper()}"
     order_id = place(sku, 1, payments.CARD_LIMIT_CENTS + 1, stock=1)
-    assert wait_for(lambda: status(order_id), "the order settled") == "cancelled"
-    assert wait_for(lambda: reservation(order_id) == "released", "the stock released")
+    assert wait_for(lambda: status(order_id), "the order settled", consumers) == "cancelled"
+    assert wait_for(lambda: reservation(order_id) == "released", "the stock released", consumers)
     with db("inventory") as conn:
         stock = inventory.get_stock(conn, sku)
     assert (stock["on_hand"], stock["reserved"]) == (1, 0)
