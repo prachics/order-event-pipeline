@@ -2,15 +2,18 @@
 
 `python -m orderflow.consumer inventory` (or orders, payments) reads its topics
 with offsets committed by hand: an event's offset is committed only after the
-event was applied, found already applied, or parked in the dead-letter topic, so
-delivery is at least once and the processed-events table makes the effect
-happen once. Kafka keeps one order's events in order (they share a key, so a
-partition); a consumer handles a partition's events one at a time.
+event was applied, found already applied, or parked in the dead-letter topic and
+the broker confirmed it, so delivery is at least once and the processed-events
+table makes the effect happen once. Kafka keeps one order's events in order (they
+share a key, so a partition); a consumer handles a partition's events one at a time.
 
 Errors that may clear (a dropped connection, a deadlock) are retried with capped
-backoff; if they persist, the consumer stops without committing, and the event is
-redelivered when it restarts. Errors that cannot clear (a malformed event, an
-order in a state the event does not fit) go to `<topic>.dlq` with the reason.
+backoff. An event that cannot be applied as it is (a message that is not an event,
+a payload its type does not allow, an order in a state the event does not fit)
+goes to `<topic>.dlq` as it came, with the reason. Anything else (retries run out,
+a missing table, a bug) stops the consumer without committing, and the event is
+read again when it restarts: a deployment problem must not drain the backlog into
+the dead-letter topic.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from typing import Any
 
 import psycopg
 
+from orderflow import events
 from orderflow.inventory import service as inventory
 from orderflow.orders import service as orders
 from orderflow.payments import service as payments
@@ -54,9 +58,12 @@ HANDLERS: dict[str, dict[str, Callable[[psycopg.Connection, dict], Any]]] = {
     },
 }
 
-# Failures that may succeed on a later try; anything else is the event's fault.
+# Failures that may succeed on a later try.
 TRANSIENT = (psycopg.OperationalError, psycopg.errors.SerializationFailure,
              psycopg.errors.DeadlockDetected)
+# Failures that are the event's: it is parked. Anything else stops the consumer.
+PERMANENT = (events.Invalid, orders.InvalidTransition, orders.UnknownOrder,
+             inventory.InvalidTransition)
 
 
 @dataclass(frozen=True)
@@ -74,12 +81,17 @@ class Malformed(Exception):
     """The message is not an event this system can read."""
 
 
+class DeadLetterFailed(Exception):
+    """The broker did not confirm a dead letter: its offset must not be committed."""
+
+
 def apply(conn: psycopg.Connection, consumer: str, event: Event) -> str:
     """Apply the event in one transaction with its processed-events row.
     Returns 'applied', 'duplicate' or 'skipped'."""
     handler = HANDLERS[consumer].get(event.type)
     if handler is None:
         return "skipped"
+    events.check(event.type, event.payload)
     with conn.transaction():
         first = conn.execute(
             "INSERT INTO processed_events (consumer, event_id) VALUES (%s, %s) "
@@ -103,7 +115,7 @@ def handle(conn: psycopg.Connection, consumer: str, event: Event,
             if attempt == attempts:
                 raise
             sleep(min(max_backoff, backoff * 2 ** (attempt - 1)))
-        except Exception as exc:  # noqa: BLE001 - every other failure is the event's
+        except PERMANENT as exc:
             reason = f"{type(exc).__name__}: {exc}"
             log.warning("%s: dead-lettering %s %s: %s", consumer, event.type, event.id, reason)
             dead_letter(event, reason)
@@ -114,15 +126,56 @@ def handle(conn: psycopg.Connection, consumer: str, event: Event,
 def decode(topic: str, partition: int, offset: int, key: bytes | None, value: bytes | None,
            headers: list[tuple[str, bytes]] | None) -> Event:
     """A Debezium outbox message: the payload as JSON, id and type in headers."""
-    meta = {k: v.decode() for k, v in (headers or []) if v is not None}
+    try:
+        meta = {k: v.decode() for k, v in (headers or []) if v is not None}
+        order = (key or b"").decode()
+    except UnicodeDecodeError as exc:
+        raise Malformed("a header or the key is not UTF-8") from exc
     try:
         payload = json.loads(value) if value else None
-    except ValueError as exc:
+    except ValueError as exc:                      # a UnicodeDecodeError among them
         raise Malformed("value is not JSON") from exc
     if not isinstance(payload, dict) or "eventId" not in meta or "eventType" not in meta:
         raise Malformed("missing payload, eventId or eventType")
-    return Event(meta["eventId"], meta["eventType"], (key or b"").decode(), payload,
-                 topic, partition, offset)
+    return Event(meta["eventId"], meta["eventType"], order, payload, topic, partition, offset)
+
+
+def park(producer, consumer_name: str, msg, reason: str, timeout: float = 10.0) -> None:
+    """Write the message to `<topic>.dlq` as it came (key, value and headers, byte for
+    byte), with who parked it, why and where it was read; return only once the broker
+    has confirmed it."""
+    delivered: list = []
+    producer.produce(f"{msg.topic()}.dlq", key=msg.key(), value=msg.value(), headers=[
+        *(msg.headers() or []), ("consumer", consumer_name.encode()),
+        ("reason", reason[:1000].encode()),
+        ("source", f"{msg.topic()}/{msg.partition()}/{msg.offset()}".encode())],
+        on_delivery=lambda error, _message: delivered.append(error))
+    if producer.flush(timeout) != 0 or not delivered:
+        raise DeadLetterFailed(f"no confirmation from the broker within {timeout} s")
+    if delivered[0] is not None:
+        raise DeadLetterFailed(f"the broker refused it: {delivered[0]}")
+
+
+def serve(consumer_name: str, consumer, producer, conn: psycopg.Connection,
+          running: Callable[[], bool] = lambda: True) -> None:
+    """The loop: each message is applied or parked, then its offset committed. Any
+    exception ends it with that message's offset uncommitted."""
+    while running():
+        msg = consumer.poll(1.0)
+        if msg is None:
+            continue
+        if msg.error():
+            log.warning("%s: %s", consumer_name, msg.error())
+            continue
+        try:
+            event = decode(msg.topic(), msg.partition(), msg.offset(), msg.key(), msg.value(),
+                           msg.headers())
+        except Malformed as exc:
+            park(producer, consumer_name, msg, f"Malformed: {exc}")
+        else:
+            handle(conn, consumer_name, event,
+                   lambda _event, reason, msg=msg: park(producer, consumer_name, msg, reason))
+        consumer.commit(message=msg, asynchronous=False)
 
 
 def run(consumer_name: str) -> None:
@@ -138,35 +191,10 @@ def run(consumer_name: str) -> None:
     producer = Producer({"bootstrap.servers": settings.kafka_bootstrap, "acks": "all",
                          "enable.idempotence": True})
     consumer.subscribe(TOPICS[consumer_name])
-
-    def dead_letter(event: Event, reason: str) -> None:
-        producer.produce(f"{event.topic}.dlq", key=event.key, value=json.dumps(event.payload),
-                         headers={"eventId": event.id, "eventType": event.type,
-                                  "consumer": consumer_name, "reason": reason[:1000],
-                                  "source": f"{event.topic}/{event.partition}/{event.offset}"})
-        producer.flush(10)   # parked durably before the offset moves past it
-
     with connect(settings.database_url(consumer_name)) as conn:
         log.info("%s consuming %s", consumer_name, ", ".join(TOPICS[consumer_name]))
         try:
-            while True:
-                msg = consumer.poll(1.0)
-                if msg is None:
-                    continue
-                if msg.error():
-                    log.warning("%s: %s", consumer_name, msg.error())
-                    continue
-                try:
-                    event = decode(msg.topic(), msg.partition(), msg.offset(), msg.key(),
-                                   msg.value(), msg.headers())
-                except Malformed as exc:
-                    event = Event("", "", (msg.key() or b"").decode(), {"raw": (msg.value() or b"")
-                                  .decode(errors="replace")}, msg.topic(), msg.partition(),
-                                  msg.offset())
-                    dead_letter(event, f"Malformed: {exc}")
-                else:
-                    handle(conn, consumer_name, event, dead_letter)
-                consumer.commit(message=msg, asynchronous=False)
+            serve(consumer_name, consumer, producer, conn)
         finally:
             consumer.close()
 

@@ -48,14 +48,22 @@ orders both `inventory.events` and `payment.events`.
 - **Once, though delivered at least once.** A consumer records each event's id in
   its service's `processed_events` table in the same transaction as the event's
   effect, so a redelivered event changes nothing. Offsets are committed by hand,
-  only after an event was applied, found already applied, or parked.
+  only after an event was applied, found already applied, or parked and the broker
+  confirmed the dead letter.
 - **In order per order.** Events are keyed by the order id, so one order's events
   share a partition, and a consumer applies a partition's events one at a time.
-- **Retry what may clear, park what cannot.** A dropped connection or a deadlock is
-  retried with capped backoff; if it persists the consumer stops without committing,
-  and the event comes back when it restarts. A malformed event, or one that does not
-  fit the order's state (a payment for an order already cancelled, say), goes to
-  `<topic>.dlq` with the reason and where it came from.
+- **Checked before applied.** Each event type's payload is validated first
+  (`orderflow/events.py`): ids are UUIDs, quantities and totals positive, one line
+  per sku, an order's total the sum of its lines. A payload that fails changes
+  nothing.
+- **Retry what may clear, park what cannot, stop on anything else.** A dropped
+  connection or a deadlock is retried with capped backoff. A message that is not an
+  event (not JSON, not UTF-8), a payload its type does not allow, or an event that
+  does not fit the state (a payment for an order already cancelled, a confirmation
+  for stock already released) goes to `<topic>.dlq` byte for byte, with the reason
+  and where it came from. Anything else (retries run out, a missing table, a bug)
+  stops the consumer without committing, and the event comes back when it restarts:
+  a broken deployment does not drain the backlog into the dead-letter topic.
 - StockReserved carries the order's total, so payments never reads the orders
   database.
 
@@ -86,6 +94,10 @@ confirmed with their stock taken, rejected without a charge, and cancelled with 
 stock freed.
 
 The tests make their own databases afresh on each run. Without Postgres they are
-skipped; `ORDERFLOW_REQUIRE_DB=1` makes that a failure. The stream tests are the
-exception: Debezium reads the service databases, so they write their orders,
-reservations and payments there, and those rows stay.
+skipped; `ORDERFLOW_REQUIRE_DB=1` makes that a failure. The stream and flow tests are
+the exception: Debezium reads the service databases, so they write their orders,
+reservations and payments there, and those rows stay. The flow tests' consumers also
+commit their offsets in the services' own consumer groups (`inventory-service` and so
+on), as a deployed consumer would; run them with no other consumers attached. Each
+consumer's output is kept in a log file, and a consumer that exits fails the test
+with the end of its log.

@@ -41,7 +41,11 @@ class IdempotencyConflict(Exception):
 
 
 class InvalidTransition(Exception):
-    pass
+    """The order is in a final status the change does not fit."""
+
+
+class UnknownOrder(LookupError):
+    """No order has this id."""
 
 
 def place(conn: psycopg.Connection, order: NewOrder,
@@ -89,7 +93,7 @@ def settle(conn: psycopg.Connection, order_id: str, status: str, reason: str | N
         row = conn.execute("SELECT status FROM orders WHERE id = %s FOR UPDATE",
                            (order_id,)).fetchone()
         if row is None:
-            raise LookupError(order_id)
+            raise UnknownOrder(order_id)
         if row["status"] == status:
             return False
         if row["status"] != "pending":

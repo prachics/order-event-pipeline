@@ -58,14 +58,20 @@ def reserve(conn: psycopg.Connection, order_id: str, items: list[dict], total_ce
         return "reserved"
 
 
+class InvalidTransition(Exception):
+    """The order's reservation is missing, or in a state the change does not fit."""
+
+
 def release(conn: psycopg.Connection, order_id: str) -> bool:
-    """Give the held stock back (the order was cancelled)."""
+    """Give the held stock back (the order was cancelled). Returns False if it was
+    already given back (a repeated event)."""
     return _finish(conn, order_id, "released", "StockReleased",
                    "UPDATE stock SET reserved = reserved - %(q)s WHERE sku = %(s)s")
 
 
 def commit(conn: psycopg.Connection, order_id: str) -> bool:
-    """Take the held stock off the shelf (the order was confirmed)."""
+    """Take the held stock off the shelf (the order was confirmed). Returns False if
+    it was already taken (a repeated event)."""
     return _finish(conn, order_id, "committed", "StockCommitted",
                    "UPDATE stock SET reserved = reserved - %(q)s, on_hand = on_hand - %(q)s "
                    "WHERE sku = %(s)s")
@@ -75,8 +81,13 @@ def _finish(conn: psycopg.Connection, order_id: str, status: str, event: str, sq
     with conn.transaction():
         row = conn.execute("SELECT status, items FROM reservations WHERE order_id = %s "
                            "FOR UPDATE", (order_id,)).fetchone()
-        if row is None or row["status"] != "reserved":
-            return False          # nothing held, or already released or committed
+        if row is None:
+            raise InvalidTransition(f"no reservation for order {order_id}")
+        if row["status"] == status:
+            return False                                   # already done
+        if row["status"] != "reserved":
+            raise InvalidTransition(f"the reservation for order {order_id} is "
+                                    f"{row['status']}, not reserved")
         for item in sorted(row["items"], key=lambda i: i["sku"]):
             conn.execute(sql, {"q": item["quantity"], "s": item["sku"]})
         conn.execute("UPDATE reservations SET status = %s, updated_at = now() "
