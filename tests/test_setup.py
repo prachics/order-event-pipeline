@@ -30,3 +30,28 @@ def test_migrate_creates_every_service_s_tables_and_can_run_again(urls):
         finally:
             for name in names.values():
                 admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+
+
+
+def test_migrate_brings_a_database_from_before_the_consumers_up_to_date(urls):
+    """The first release's reservations had no total_cents; migrate adds it in place."""
+    import uuid
+
+    from orderflow.db import connect, migrate
+
+    with connect(urls["inventory"]) as conn:
+        conn.execute("DROP TABLE reservations")
+        conn.execute("CREATE TABLE reservations (order_id UUID PRIMARY KEY, items JSONB NOT NULL, "
+                     "status TEXT NOT NULL, reason TEXT, updated_at TIMESTAMPTZ NOT NULL "
+                     "DEFAULT now())")
+        old = str(uuid.uuid4())
+        conn.execute("INSERT INTO reservations (order_id, items, status) VALUES (%s, '[]', "
+                     "'reserved')", (old,))
+    migrate({"inventory": urls["inventory"]})
+    with connect(urls["inventory"]) as conn:
+        column = conn.execute("SELECT data_type, is_nullable FROM information_schema.columns "
+                              "WHERE table_name = 'reservations' AND column_name = 'total_cents'"
+                              ).fetchone()
+        assert (column["data_type"], column["is_nullable"]) == ("bigint", "NO")
+        assert conn.execute("SELECT total_cents FROM reservations WHERE order_id = %s",
+                            (old,)).fetchone()["total_cents"] == 0
