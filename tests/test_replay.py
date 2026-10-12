@@ -1,0 +1,85 @@
+"""A dead letter goes back to its topic once its cause is fixed, and is applied once.
+Needs Redpanda (`docker compose up -d redpanda`), then
+ORDERFLOW_INTEGRATION=1 pytest tests/test_replay.py."""
+
+import json
+import os
+import time
+import uuid
+
+import pytest
+
+from orderflow.config import get_settings
+from orderflow.consumer import Event, apply, serve
+from orderflow.dlq import pending, replay
+
+pytestmark = pytest.mark.skipif(not os.environ.get("ORDERFLOW_INTEGRATION"),
+                                reason="needs Redpanda (ORDERFLOW_INTEGRATION=1)")
+
+WAIT_SECONDS = 60
+
+
+class Counting:
+    def __init__(self, producer):
+        self.producer, self.parked = producer, 0
+
+    def produce(self, *args, **kwargs):
+        self.parked += 1
+        self.producer.produce(*args, **kwargs)
+
+    def flush(self, timeout):
+        return self.producer.flush(timeout)
+
+
+def test_a_parked_event_is_replayed_once_its_cause_is_fixed(db):
+    from confluent_kafka import Consumer, Producer
+    from confluent_kafka.admin import AdminClient, NewTopic
+
+    bootstrap = get_settings().kafka_bootstrap
+    topic = f"replay-test-{uuid.uuid4().hex[:8]}"
+    admin = AdminClient({"bootstrap.servers": bootstrap})
+    admin.create_topics([NewTopic(topic, num_partitions=1, replication_factor=1)])[topic].result(30)
+    conn = db["inventory"]
+    conn.execute("INSERT INTO stock (sku, on_hand) VALUES ('SKU-1', 5)")
+    order, event_id = str(uuid.uuid4()), str(uuid.uuid4())
+    producer = Producer({"bootstrap.servers": bootstrap, "acks": "all",
+                         "enable.idempotence": True})
+    # A confirmation that arrives before its order's reservation exists: parked.
+    producer.produce(topic, key=order, value=json.dumps({"order_id": order}),
+                     headers=[("eventId", event_id), ("eventType", "OrderConfirmed")])
+    assert producer.flush(30) == 0
+    consumer = Consumer({"bootstrap.servers": bootstrap, "group.id": f"test-{uuid.uuid4()}",
+                         "enable.auto.commit": False, "auto.offset.reset": "earliest"})
+    consumer.subscribe([topic])
+    parking = Counting(producer)
+    deadline = time.monotonic() + WAIT_SECONDS
+
+    def reservation() -> str | None:
+        row = conn.execute("SELECT status FROM reservations WHERE order_id = %s",
+                           (order,)).fetchone()
+        return row["status"] if row else None
+
+    try:
+        serve("inventory", consumer, parking, conn,
+              lambda: time.monotonic() < deadline and parking.parked == 0)
+        assert parking.parked == 1 and reservation() is None
+        letters, _ = pending(topic, bootstrap)
+        assert [(d.event_id, d.event_type, d.consumer) for d in letters] == \
+            [(event_id, "OrderConfirmed", "inventory")]
+        assert letters[0].reason.startswith("InvalidTransition")
+
+        # The cause fixed: the order's reservation is made.
+        apply(conn, "inventory", Event(str(uuid.uuid4()), "OrderPlaced", order, {
+            "order_id": order, "total_cents": 100,
+            "items": [{"sku": "SKU-1", "quantity": 1, "unit_price_cents": 100}]}))
+        assert [d.event_id for d in replay(topic, bootstrap)] == [event_id]
+        assert pending(topic, bootstrap)[0] == [] and replay(topic, bootstrap) == []
+
+        serve("inventory", consumer, parking, conn,
+              lambda: time.monotonic() < deadline and reservation() != "committed")
+        assert reservation() == "committed" and parking.parked == 1
+        assert conn.execute("SELECT count(*) AS n FROM processed_events WHERE event_id = %s",
+                            (event_id,)).fetchone()["n"] == 1
+    finally:
+        consumer.close()
+        admin.delete_topics([topic, f"{topic}.dlq"])

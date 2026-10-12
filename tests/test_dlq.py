@@ -5,6 +5,8 @@ import json
 
 from orderflow.dlq import DeadLetter, chosen, dead_letter, replay_headers, replayed_through
 
+E1, E2, E3, E5 = ("00000000-0000-4000-8000-00000000000" + n for n in "1235")
+
 
 class Msg:
     def __init__(self, offset, headers, value=b'{"order_id": "o-1"}', partition=0):
@@ -30,11 +32,11 @@ class Msg:
         return self._headers
 
 
-HEADERS = [("eventId", b"e-1"), ("eventType", b"OrderPlaced"), ("consumer", b"inventory"),
-           ("reason", b"KeyError: 'items'"), ("source", b"order.events/0/41")]
+HEADERS = [("eventId", E1.encode()), ("eventType", b"OrderPlaced"), ("consumer", b"inventory"),
+           ("reason", b"Invalid: OrderPlaced: items"), ("source", b"order.events/0/41")]
 
 
-def letter(offset, event_id="e-1", partition=0):
+def letter(offset, event_id=E1, partition=0):
     return DeadLetter("order.events", partition, offset, "o-1", {}, event_id, "OrderPlaced",
                       "r", "inventory", "s")
 
@@ -43,26 +45,35 @@ def test_a_parked_message_is_read_back_with_its_reason_and_origin():
     d = dead_letter(Msg(7, HEADERS))
     assert (d.topic, d.offset, d.key, d.payload) == ("order.events", 7, "o-1", {"order_id": "o-1"})
     assert (d.event_id, d.event_type, d.reason, d.consumer, d.source) == (
-        "e-1", "OrderPlaced", "KeyError: 'items'", "inventory", "order.events/0/41")
+        E1, "OrderPlaced", "Invalid: OrderPlaced: items", "inventory", "order.events/0/41")
+
+
+def test_a_replay_sends_the_message_as_it_came_without_the_parking_headers():
+    bad = b"\xff{"
+    d = dead_letter(Msg(7, [*HEADERS, ("trace", bad)], value=bad))
+    assert (d.raw_key, d.raw_value) == (b"o-1", bad)
+    assert replay_headers(d) == [("eventId", E1.encode()), ("eventType", b"OrderPlaced"),
+                                 ("trace", bad), ("replayedFrom", b"order.events.dlq/0/7")]
+    assert d.payload == "\ufffd{"                   # readable, with a replacement character
 
 
 def test_an_unreadable_payload_is_kept_as_text():
     assert dead_letter(Msg(1, HEADERS, value=b"not json")).payload == "not json"
 
 
-def test_a_replay_carries_the_original_event_id_and_type():
-    assert replay_headers(letter(7)) == {"eventId": "e-1", "eventType": "OrderPlaced",
-                                         "replayedFrom": "order.events.dlq/0/7"}
+def test_a_letter_replayed_and_parked_again_carries_one_replayed_from():
+    again = dead_letter(Msg(9, [*HEADERS, ("replayedFrom", b"order.events.dlq/0/7")]))
+    assert [k for k, _ in replay_headers(again)] == ["eventId", "eventType", "replayedFrom"]
 
 
-def test_replay_chooses_by_event_id_and_never_sends_a_letter_without_one():
-    letters = [letter(1, "e-1"), letter(2, "e-2"), letter(3, "")]
+def test_replay_chooses_by_event_id_and_never_sends_a_letter_without_a_uuid_one():
+    letters = [letter(1, E1), letter(2, E2), letter(3, ""), letter(4, "not-a-uuid")]
     assert [d.offset for d in chosen(letters, None)] == [1, 2]
-    assert [d.offset for d in chosen(letters, {"e-2"})] == [2]
+    assert [d.offset for d in chosen(letters, {E2})] == [2]
 
 
 def test_the_replayer_moves_only_past_replayed_letters_at_the_front():
-    pending = [letter(1, "e-1"), letter(2, "e-2"), letter(3, "e-3"), letter(5, "e-5", 1)]
+    pending = [letter(1, E1), letter(2, E2), letter(3, E3), letter(5, E5, 1)]
     assert replayed_through(pending, pending) == {0: 4, 1: 6}
     # e-2 was not chosen: the replayer stops before it, so it stays pending.
     assert replayed_through(pending, [pending[0], pending[2]]) == {0: 2}

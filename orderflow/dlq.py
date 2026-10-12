@@ -3,21 +3,28 @@
     python -m orderflow.dlq list order.events
     python -m orderflow.dlq replay order.events [--event-id ID ...]
 
-A consumer parks an event it cannot apply in `<topic>.dlq`, with the reason. A
-parked event was never marked processed, so replaying it (the same key, payload
-and event id, back on its original topic) applies it once if the cause is gone,
-and parks it again if not. The replayer's consumer group remembers how far it has
-replayed, so `list` shows only what is still waiting and nothing is sent twice.
+A consumer parks a message it cannot apply in `<topic>.dlq` as it came, adding who
+parked it, why and where it was read. A parked event was never marked processed, so
+replaying it (the original key, value and headers, byte for byte, back on its
+topic) applies it once if the cause is gone, and parks it again if not. The
+replayer's consumer group remembers how far it has replayed, so `list` shows only
+what is still waiting and nothing is sent twice.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol
 
+from orderflow.consumer import EVENT_ID
+
 GROUP = "dlq-replayer"
+# Headers the consumer adds when it parks a message, and the replayer when it sends
+# one back: not the event's own.
+ADDED = {"consumer", "reason", "source", "replayedFrom"}
+RAW = ("raw_key", "raw_value", "raw_headers")
 
 
 @dataclass(frozen=True)
@@ -32,6 +39,10 @@ class DeadLetter:
     reason: str
     consumer: str
     source: str             # topic/partition/offset it was first read from
+    # The message as it came, for the replay.
+    raw_key: bytes | None = field(default=None, repr=False)
+    raw_value: bytes | None = field(default=None, repr=False)
+    raw_headers: tuple[tuple[str, bytes], ...] = field(default=(), repr=False)
 
 
 class Message(Protocol):
@@ -44,29 +55,35 @@ class Message(Protocol):
 
 
 def dead_letter(message: Message) -> DeadLetter:
-    headers = {k: v.decode() for k, v in message.headers() or [] if v is not None}
-    raw = (message.value() or b"").decode(errors="replace")
+    """A parked message, readable whatever its bytes (text that is not UTF-8 is shown
+    with replacement characters; the raw bytes are what a replay sends)."""
+    raw = list(message.headers() or [])
+    headers = {k: v.decode(errors="replace") for k, v in raw if v is not None}
+    text = (message.value() or b"").decode(errors="replace")
     try:
-        payload = json.loads(raw)
+        payload = json.loads(text)
     except ValueError:
-        payload = raw
+        payload = text
     return DeadLetter(message.topic().removesuffix(".dlq"), message.partition(), message.offset(),
-                      (message.key() or b"").decode(), payload, headers.get("eventId", ""),
-                      headers.get("eventType", ""), headers.get("reason", ""),
-                      headers.get("consumer", ""), headers.get("source", ""))
+                      (message.key() or b"").decode(errors="replace"), payload,
+                      headers.get("eventId", ""), headers.get("eventType", ""),
+                      headers.get("reason", ""), headers.get("consumer", ""),
+                      headers.get("source", ""), message.key(), message.value(),
+                      tuple((k, v) for k, v in raw if k not in ADDED))
 
 
-def replay_headers(letter: DeadLetter) -> dict[str, str]:
+def replay_headers(letter: DeadLetter) -> list[tuple[str, bytes]]:
     """The original event's headers, so consumers deduplicate and route it as before,
     plus where the replay came from."""
-    return {"eventId": letter.event_id, "eventType": letter.event_type,
-            "replayedFrom": f"{letter.topic}.dlq/{letter.partition}/{letter.offset}"}
+    return [*letter.raw_headers,
+            ("replayedFrom", f"{letter.topic}.dlq/{letter.partition}/{letter.offset}".encode())]
 
 
 def chosen(letters: list[DeadLetter], event_ids: set[str] | None) -> list[DeadLetter]:
-    """Replayable letters, filtered to `event_ids` if given. A letter without an
+    """Replayable letters, filtered to `event_ids` if given. A letter without a UUID
     event id (an unreadable message) cannot be applied once, so it is never replayed."""
-    return [d for d in letters if d.event_id and (event_ids is None or d.event_id in event_ids)]
+    return [d for d in letters if EVENT_ID.match(d.event_id)
+            and (event_ids is None or d.event_id in event_ids)]
 
 
 def pending(topic: str, bootstrap: str) -> tuple[list[DeadLetter], list]:
@@ -114,11 +131,13 @@ def replay(topic: str, bootstrap: str, event_ids: set[str] | None = None) -> lis
         return []
     producer = Producer({"bootstrap.servers": bootstrap, "acks": "all",
                          "enable.idempotence": True})
+    errors: list = []
     for letter in picked:
-        producer.produce(letter.topic, key=letter.key, value=json.dumps(letter.payload),
-                         headers=replay_headers(letter))
-    if producer.flush(30) != 0:
-        raise RuntimeError("some replays were not acknowledged; nothing was marked replayed")
+        producer.produce(letter.topic, key=letter.raw_key, value=letter.raw_value,
+                         headers=replay_headers(letter),
+                         on_delivery=lambda error, _message: errors.append(error))
+    if producer.flush(30) != 0 or len(errors) != len(picked) or any(errors):
+        raise RuntimeError("some replays were not confirmed; nothing was marked replayed")
     advance = replayed_through(letters, picked)
     if advance:
         consumer = Consumer({"bootstrap.servers": bootstrap, "group.id": GROUP,
@@ -164,7 +183,8 @@ def main() -> None:
     bootstrap = get_settings().kafka_bootstrap
     if args.command == "list":
         letters, _ = pending(args.topic, bootstrap)
-        print(json.dumps([asdict(d) for d in letters], indent=2))
+        print(json.dumps([{k: v for k, v in asdict(d).items() if k not in RAW}
+                          for d in letters], indent=2))
     else:
         done = replay(args.topic, bootstrap, set(args.event_ids) if args.event_ids else None)
         print(f"replayed {len(done)}: {', '.join(d.event_id for d in done)}")

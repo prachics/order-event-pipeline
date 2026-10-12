@@ -3,8 +3,8 @@
 Three services, orders, inventory and payments, that keep each other consistent
 through events instead of shared tables or distributed transactions.
 
-**Status:** services, the transactional outbox and the consumers done; replay, the
-chaos suite and dashboards in progress.
+**Status:** services, the transactional outbox, the consumers and dead-letter replay
+done; the chaos suite and dashboards in progress.
 
 ## How an order moves
 
@@ -58,15 +58,35 @@ orders both `inventory.events` and `payment.events`.
   nothing.
 - **Retry what may clear, park what cannot, stop on anything else.** A dropped
   connection or a deadlock is retried with capped backoff, on a new connection if
-  the old one broke. A message that is not an
-  event (not JSON, not UTF-8), a payload its type does not allow, or an event that
-  does not fit the state (a payment for an order already cancelled, a confirmation
-  for stock already released) goes to `<topic>.dlq` byte for byte, with the reason
-  and where it came from. Anything else (retries run out, a missing table, a bug)
-  stops the consumer without committing, and the event comes back when it restarts:
-  a broken deployment does not drain the backlog into the dead-letter topic.
+  the old one broke. A message that is not an event (not JSON, not UTF-8), a payload
+  its type does not allow, or an event that does not fit the state (a payment for an
+  order already cancelled, a confirmation for stock already released) goes to
+  `<topic>.dlq` byte for byte, with the reason and where it came from. Anything else
+  (retries run out, a missing table, a bug) stops the consumer without committing,
+  and the event comes back when it restarts: a broken deployment does not drain the
+  backlog into the dead-letter topic.
 - StockReserved carries the order's total, so payments never reads the orders
   database.
+
+## Dead letters
+
+A parked message waits in `<topic>.dlq` as it came, with headers saying which
+consumer parked it, why, and where it was read. Once the cause is fixed (a missing
+reservation made, a bug deployed away), send it back:
+
+```bash
+.venv/bin/python -m orderflow.dlq list order.events        # what is waiting, and why
+.venv/bin/python -m orderflow.dlq replay order.events      # all of it, or --event-id ID
+```
+
+A replay sends the original key, value and headers back to the original topic, plus
+`replayedFrom`. The event was never marked processed, so the consumer applies it
+once, or parks it again if the cause is still there. A message without a UUID event
+id cannot be applied once, so it is never replayed. The replayer's consumer group
+(`dlq-replayer`) moves past each letter it sent once the broker confirms the resend,
+so `list` shows only what is still waiting. A letter left out by `--event-id` stays
+waiting, and so does everything after it on its partition: one of those already
+replayed may be offered again, which is harmless, since its event id is applied once.
 
 ## Run it
 
@@ -87,7 +107,7 @@ The inventory and payments APIs are `orderflow.api:inventory` and
 ```bash
 .venv/bin/pytest -q                                           # needs the compose Postgres
 ORDERFLOW_INTEGRATION=1 .venv/bin/pytest -q tests/test_stream.py tests/test_flow.py \
-    tests/test_partitions.py
+    tests/test_partitions.py tests/test_replay.py
 ```
 
 `test_stream.py` follows each service's events through Debezium to its topic;
@@ -95,7 +115,9 @@ ORDERFLOW_INTEGRATION=1 .venv/bin/pytest -q tests/test_stream.py tests/test_flow
 confirmed with their stock taken, rejected without a charge, and cancelled with their
 stock freed; `test_partitions.py` sends thirty orders' events through a topic with
 three partitions and checks no confirmation is applied before its order's
-reservation (sent without the order as key, a third of them are).
+reservation (sent without the order as key, a third of them are); `test_replay.py`
+parks a confirmation that arrives before its reservation, makes the reservation,
+replays it, and checks it is applied once and the dead-letter topic is left empty.
 
 The tests make their own databases afresh on each run. Without Postgres they are
 skipped; `ORDERFLOW_REQUIRE_DB=1` makes that a failure. The stream and flow tests are
