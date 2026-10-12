@@ -77,3 +77,48 @@ def test_concurrent_orders_never_oversell(db, urls):
         t.join()
     assert outcomes.count("reserved") == 5 and outcomes.count("rejected") == 7
     assert stock(db["inventory"], "SKU-1")["reserved"] == 5
+
+
+def test_the_same_order_reserved_at_once_is_decided_once(db, urls):
+    """Every delivery gets the decision; one hold, one event."""
+    from concurrent.futures import ThreadPoolExecutor
+    inventory.set_stock(db["inventory"], "SKU-1", 10)
+    oid, barrier = order_id(), threading.Barrier(6)
+
+    def reserve():
+        with connect(urls["inventory"]) as conn:
+            barrier.wait(timeout=10)
+            return inventory.reserve(conn, oid, [{"sku": "SKU-1", "quantity": 4}])
+
+    with ThreadPoolExecutor(6) as pool:
+        results = [f.result(timeout=10) for f in [pool.submit(reserve) for _ in range(6)]]
+    assert results == ["reserved"] * 6
+    assert stock(db["inventory"], "SKU-1")["reserved"] == 4
+    assert events(db["inventory"]) == [("StockReserved", oid)]
+
+
+def test_if_the_event_cannot_be_written_nothing_is_held_or_released(db, monkeypatch):
+    from orderflow import outbox
+    inventory.set_stock(db["inventory"], "SKU-1", 10)
+    held = order_id()
+    inventory.reserve(db["inventory"], held, [{"sku": "SKU-1", "quantity": 4}])
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("outbox unavailable")
+
+    monkeypatch.setattr(outbox, "record", broken)
+    other = order_id()
+    conn = db["inventory"]
+    for attempt in (lambda: inventory.reserve(conn, other, [{"sku": "SKU-1", "quantity": 1}]),
+                    lambda: inventory.release(conn, held),
+                    lambda: inventory.commit(conn, held)):
+        try:
+            attempt()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the broken outbox went unnoticed")
+    assert stock(db["inventory"], "SKU-1") == {"sku": "SKU-1", "on_hand": 10, "reserved": 4,
+                                               "available": 6}
+    rows = conn.execute("SELECT order_id::text, status FROM reservations").fetchall()
+    assert rows == [{"order_id": held, "status": "reserved"}]

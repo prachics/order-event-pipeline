@@ -6,6 +6,7 @@ aliases defined inside each factory, which FastAPI resolves only when annotation
 are evaluated where they are written.
 """
 
+import uuid
 from collections.abc import Iterator
 from typing import Annotated, Any
 
@@ -43,8 +44,8 @@ def create_orders_app() -> FastAPI:
         return _order(row)
 
     @app.get("/orders/{order_id}")
-    def get(order_id: str, conn: DB) -> dict[str, Any]:
-        row = order_service.get(conn, order_id)
+    def get(order_id: uuid.UUID, conn: DB) -> dict[str, Any]:
+        row = order_service.get(conn, str(order_id))
         if row is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no order {order_id}")
         return _order(row)
@@ -89,8 +90,8 @@ def create_payments_app() -> FastAPI:
     DB = Annotated[psycopg.Connection, Depends(_db("payments"))]
 
     @app.get("/payments/{order_id}")
-    def get(order_id: str, conn: DB) -> dict[str, Any]:
-        row = payment_service.get(conn, order_id)
+    def get(order_id: uuid.UUID, conn: DB) -> dict[str, Any]:
+        row = payment_service.get(conn, str(order_id))
         if row is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no payment for {order_id}")
         return {**row, "order_id": str(row["order_id"])}

@@ -18,7 +18,8 @@ def client(db, monkeypatch):
 
     monkeypatch.setattr(api, "get_settings", TestSettings)
     return {"orders": TestClient(api.create_orders_app()),
-            "inventory": TestClient(api.create_inventory_app())}
+            "inventory": TestClient(api.create_inventory_app()),
+            "payments": TestClient(api.create_payments_app())}
 
 
 def test_placing_an_order_and_retrying_it(client):
@@ -51,3 +52,8 @@ def test_stock_cannot_be_set_below_what_is_reserved(client, db):
     assert inv.put("/stock/SKU-1", json={"on_hand": 1}).status_code == 409
     assert inv.get("/stock/SKU-1").json() == {"sku": "SKU-1", "on_hand": 3, "reserved": 2,
                                               "available": 1}
+
+
+def test_a_malformed_id_is_a_validation_error_not_a_server_error(client):
+    assert client["orders"].get("/orders/not-a-uuid").status_code == 422
+    assert client["payments"].get("/payments/not-a-uuid").status_code == 422

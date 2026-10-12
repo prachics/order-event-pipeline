@@ -25,6 +25,10 @@ def get_stock(conn: psycopg.Connection, sku: str) -> dict[str, Any] | None:
 def reserve(conn: psycopg.Connection, order_id: str, items: list[dict]) -> str:
     """Hold every line of the order, or none. Returns 'reserved' or 'rejected'."""
     with conn.transaction():
+        # One decision per order: a second delivery of the same order waits here,
+        # then finds the decision instead of trying to make it again.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                     (f"reservation:{order_id}",))
         done = conn.execute("SELECT status FROM reservations WHERE order_id = %s",
                             (order_id,)).fetchone()
         if done is not None:

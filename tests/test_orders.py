@@ -48,21 +48,30 @@ def test_a_retried_request_returns_the_first_order(db):
 
 
 def test_concurrent_retries_create_one_order(db, urls):
+    from concurrent.futures import ThreadPoolExecutor
+
     from orderflow.db import connect
 
-    ids, barrier = [], threading.Barrier(8)
+    barrier = threading.Barrier(8)
 
     def place():
         with connect(urls["orders"]) as conn:
-            barrier.wait()
-            ids.append(orders.place(conn, ORDER, idempotency_key="k-race")[0]["id"])
+            barrier.wait(timeout=10)
+            return orders.place(conn, ORDER, idempotency_key="k-race")
 
-    threads = [threading.Thread(target=place) for _ in range(8)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert len(set(ids)) == 1 and len(events(db["orders"])) == 1
+    with ThreadPoolExecutor(8) as pool:
+        results = [f.result(timeout=10) for f in [pool.submit(place) for _ in range(8)]]
+    assert len({row["id"] for row, _ in results}) == 1         # every caller got the order
+    assert sum(created for _, created in results) == 1
+    assert db["orders"].execute("SELECT count(*) AS n FROM orders").fetchone()["n"] == 1
+    assert len(events(db["orders"])) == 1
+
+
+def test_the_largest_order_validation_allows_is_stored_whole(db):
+    big = NewOrder(customer="ada", items=[{"sku": f"SKU-{i}", "quantity": 100,
+                                           "unit_price_cents": 10_000_000} for i in range(1, 4)])
+    row, _ = orders.place(db["orders"], big)
+    assert row["total_cents"] == 3_000_000_000                 # past the 32-bit range
 
 
 def test_an_order_settles_once(db):
