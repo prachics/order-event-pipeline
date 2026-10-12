@@ -32,7 +32,7 @@ def place(conn) -> str:
 
 def reject(conn) -> str:
     order_id = str(uuid.uuid4())                # a sku nobody stocks: rejected
-    inventory.reserve(conn, order_id, [{"sku": f"STREAM-TEST-{order_id}", "quantity": 1}])
+    inventory.reserve(conn, order_id, [{"sku": f"STREAM-TEST-{order_id}", "quantity": 1}], 100)
     return order_id
 
 

@@ -5,8 +5,10 @@ import psycopg
 from orderflow.config import SERVICES, get_settings
 from orderflow.db import migrate
 
-TABLES = {"orders": {"orders", "outbox"}, "inventory": {"stock", "reservations", "outbox"},
-          "payments": {"payments", "outbox"}}
+# Each service also keeps the ids of the events it has applied (processed_events).
+TABLES = {"orders": {"orders", "outbox", "processed_events"},
+          "inventory": {"stock", "reservations", "outbox", "processed_events"},
+          "payments": {"payments", "outbox", "processed_events"}}
 
 
 def test_migrate_creates_every_service_s_tables_and_can_run_again(urls):
