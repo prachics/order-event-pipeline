@@ -39,3 +39,13 @@ def test_a_charge_past_the_32_bit_range_is_recorded(db):
     oid = str(uuid.uuid4())
     assert payments.charge(db["payments"], oid, 3_000_000_000) == "declined"
     assert payments.get(db["payments"], oid)["amount_cents"] == 3_000_000_000
+
+
+def test_an_event_leaves_out_fields_that_are_empty(db):
+    """Debezium drops null fields from the payload it publishes; the outbox holds
+    the event as it will be published."""
+    conn, oid = db["payments"], str(uuid.uuid4())
+    payments.charge(conn, oid, 100)
+    payload = conn.execute("SELECT payload FROM outbox WHERE aggregateid = %s",
+                           (oid,)).fetchone()["payload"]
+    assert payload == {"order_id": oid, "amount_cents": 100}
