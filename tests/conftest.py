@@ -40,7 +40,7 @@ def urls():
 def db(urls):
     conns = {service: connect(url) for service, url in urls.items()}
     for service, conn in conns.items():
-        conn.execute(f"TRUNCATE outbox, {TABLES[service]}")
+        conn.execute(f"TRUNCATE outbox, processed_events, {TABLES[service]}")
     yield conns
     for conn in conns.values():
         conn.close()

@@ -22,7 +22,7 @@ def get_stock(conn: psycopg.Connection, sku: str) -> dict[str, Any] | None:
                         "FROM stock WHERE sku = %s", (sku,)).fetchone()
 
 
-def reserve(conn: psycopg.Connection, order_id: str, items: list[dict]) -> str:
+def reserve(conn: psycopg.Connection, order_id: str, items: list[dict], total_cents: int) -> str:
     """Hold every line of the order, or none. Returns 'reserved' or 'rejected'."""
     with conn.transaction():
         done = conn.execute("SELECT status FROM reservations WHERE order_id = %s",
@@ -38,17 +38,18 @@ def reserve(conn: psycopg.Connection, order_id: str, items: list[dict]) -> str:
                  if sku not in rows or rows[sku]["available"] < qty]
         if short:
             reason = f"not enough stock: {', '.join(sorted(short))}"
-            conn.execute("INSERT INTO reservations (order_id, items, status, reason) "
-                         "VALUES (%s, %s, 'rejected', %s)", (order_id, json.dumps(items), reason))
+            conn.execute("INSERT INTO reservations (order_id, items, total_cents, status, reason) "
+                         "VALUES (%s, %s, %s, 'rejected', %s)",
+                         (order_id, json.dumps(items), total_cents, reason))
             outbox.record(conn, "inventory", order_id, "StockRejected",
                           {"order_id": order_id, "reason": reason})
             return "rejected"
         for sku, qty in wanted.items():
             conn.execute("UPDATE stock SET reserved = reserved + %s WHERE sku = %s", (qty, sku))
-        conn.execute("INSERT INTO reservations (order_id, items, status) "
-                     "VALUES (%s, %s, 'reserved')", (order_id, json.dumps(items)))
+        conn.execute("INSERT INTO reservations (order_id, items, total_cents, status) "
+                     "VALUES (%s, %s, %s, 'reserved')", (order_id, json.dumps(items), total_cents))
         outbox.record(conn, "inventory", order_id, "StockReserved",
-                      {"order_id": order_id, "items": items})
+                      {"order_id": order_id, "items": items, "total_cents": total_cents})
         return "reserved"
 
 

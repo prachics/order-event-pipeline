@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS stock (
 CREATE TABLE IF NOT EXISTS reservations (
     order_id   UUID        PRIMARY KEY,
     items      JSONB       NOT NULL,
+    -- Carried on to payments in StockReserved, so payments never reads orders.
+    total_cents INT        NOT NULL,
     status     TEXT        NOT NULL
                CHECK (status IN ('reserved', 'rejected', 'released', 'committed')),
     reason     TEXT,

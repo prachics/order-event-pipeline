@@ -22,6 +22,15 @@ CREATE TABLE IF NOT EXISTS outbox (
     payload       JSONB       NOT NULL,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Events a consumer has applied, recorded in the same transaction as their
+-- effect: a redelivered event finds its id here and changes nothing.
+CREATE TABLE IF NOT EXISTS processed_events (
+    consumer     TEXT        NOT NULL,
+    event_id     UUID        NOT NULL,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (consumer, event_id)
+);
 """
 
 

@@ -47,7 +47,7 @@ def test_stock_cannot_be_set_below_what_is_reserved(client, db):
     inv = client["inventory"]
     assert inv.put("/stock/SKU-1", json={"on_hand": 3}).json()["available"] == 3
     inventory.reserve(db["inventory"], "00000000-0000-0000-0000-000000000001",
-                      [{"sku": "SKU-1", "quantity": 2}])
+                      [{"sku": "SKU-1", "quantity": 2}], 100)
     assert inv.put("/stock/SKU-1", json={"on_hand": 1}).status_code == 409
     assert inv.get("/stock/SKU-1").json() == {"sku": "SKU-1", "on_hand": 3, "reserved": 2,
                                               "available": 1}
