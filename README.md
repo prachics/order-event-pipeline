@@ -44,6 +44,16 @@ Dead letters:
 .venv/bin/python -m orderflow.dlq replay order.events
 ```
 
+## Layout
+
+| Path | What is there |
+|---|---|
+| `orderflow/orders`, `inventory`, `payments` | The three services: domain logic and HTTP APIs |
+| `orderflow/outbox.py`, `consumer.py`, `dlq.py` | Outbox writes, idempotent consumer loop, dead-letter list and replay |
+| `orderflow/events.py` | Event payload validation |
+| `connect/` | Registers the Debezium outbox connectors |
+| `db/init.sql` | Creates each service's database |
+
 ## Tests
 
 ```bash
